@@ -195,7 +195,6 @@ async function handleCore(method,args) {
       await save();
       if(!group)await mutate(()=>chrome.tabGroups.update(ws.groupId,{title:args.title,color:colorFor(ws)}));
     }
-    await mutate(()=>chrome.tabs.update(tab.id,{active:true}));
     return {generation:state.generation,page:await checkedPage(args),reused:already,createdGroup:!group};
   }
   if(method==='adopt_popup') {
@@ -296,18 +295,13 @@ async function handleCore(method,args) {
     const page=await checkedPage(args);
     const ws=state.workspaces[args.threadId];
     if(capture)fail('CAPTURE_ALREADY_IN_PROGRESS');
-    const tabs=await chrome.tabs.query({windowId:page.windowId,active:true});
-    const active=tabs.find(t=>t.active);
-    const previousTarget=active&&(await chrome.debugger.getTargets()).find(t=>t.tabId===active.id&&t.type==='page');
-    if(active&&!previousTarget)fail('PAGE_MAPPING_UNAVAILABLE');
-    // Restoring window tab selection also covers a user's ordinary active tab;
-    // no page content or automation permission is granted to that tab.
-    const previous=active&&{tabId:active.id,targetId:previousTarget.id,groupId:active.groupId};
+    const group=await chrome.tabGroups.get(ws.groupId);
+    const [active]=await chrome.tabs.query({windowId:page.windowId,active:true});
+    if(!Number.isInteger(active?.id))fail('CAPTURE_ACTIVE_TAB_UNAVAILABLE');
     // Tab selection is required for capture; keep the OS window minimized and
     // unfocused. The upstream captures from the compositor surface.
-    const group=await chrome.tabGroups.get(ws.groupId);
-    await mutate(()=>chrome.tabs.update(page.tabId,{active:true}));
-    capture={request:activeRequest,token:crypto.randomUUID(),threadId:args.threadId,tabId:page.tabId,windowId:page.windowId,groupId:ws.groupId,collapsed:group.collapsed,previous};
+    if(active.id!==page.tabId)await mutate(()=>chrome.tabs.update(page.tabId,{active:true}));
+    capture={request:activeRequest,token:crypto.randomUUID(),threadId:args.threadId,tabId:page.tabId,windowId:page.windowId,groupId:ws.groupId,collapsed:group.collapsed,previousTabId:active.id};
     const lease=capture;
     captureTimer=setTimeout(()=>{if(capture===lease)void enqueue(()=>handle('finish_capture',{threadId:lease.threadId,token:lease.token})).catch(()=>{});},45000);captureTimer?.unref?.();
     return {generation:state.generation,page,token:capture.token};
@@ -315,15 +309,16 @@ async function handleCore(method,args) {
   if(method==='finish_capture'){
     if(!capture||capture.token!==args.token||capture.threadId!==args.threadId)fail('CAPTURE_NOT_OWNED');
     const lease=capture;capture=undefined;clearTimeout(captureTimer);captureTimer=undefined;
-    const tabs=await chrome.tabs.query({windowId:lease.windowId,active:true});
-    if(tabs.find(t=>t.active)?.id===lease.tabId&&lease.previous){
-      const targets=await chrome.debugger.getTargets();
-      if(targets.some(p=>p.tabId===lease.previous.tabId&&p.id===lease.previous.targetId)){
-        await mutate(()=>chrome.tabs.update(lease.previous.tabId,{active:true}));
-        if(lease.collapsed&&lease.previous.groupId!==lease.groupId)await mutate(()=>chrome.tabGroups.update(lease.groupId,{collapsed:true}));
-      }
-    }
-    return {generation:state.generation};
+    if(lease.previousTabId===lease.tabId)return {generation:state.generation,restoration:'ALREADY_ACTIVE'};
+    const tabs=await chrome.tabs.query({windowId:lease.windowId});
+    if(tabs.find(t=>t.active)?.id!==lease.tabId)return {generation:state.generation,restoration:'ACTIVE_TAB_CHANGED'};
+    // Restore the original Chrome tab in the same window even if its CDP
+    // target changed. This changes selection only, never page ownership.
+    const previous=tabs.find(t=>t.id===lease.previousTabId);
+    if(!previous)return {generation:state.generation,restoration:'PREVIOUS_TAB_UNAVAILABLE'};
+    await mutate(()=>chrome.tabs.update(previous.id,{active:true}));
+    if(lease.collapsed&&previous.groupId!==lease.groupId)await mutate(()=>chrome.tabGroups.update(lease.groupId,{collapsed:true}));
+    return {generation:state.generation,restoration:'RESTORED'};
   }
   if(method==='ungroup'){
     if(args.generation!==state.generation)fail('WORKSPACE_RESTORE_REQUIRED');

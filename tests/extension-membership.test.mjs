@@ -96,6 +96,18 @@ test('automatic ungroup keeps the exact protected tab in its window and removes 
  assert.equal((await f.call('list',{threadId:'root'})).workspace.status,'EMPTY');
 });
 
+test('importing and reimporting a background tab preserve the selected tab',async()=>{
+ const f=await fixture(),active=f.add({active:true}),background=f.add();
+ const args={threadId:'root',tabId:background.id,targetId:background.targetId,title:'Workspace'};
+ const moved=await f.call('move_tab_to_workspace',args);
+ const reused=await f.call('move_tab_to_workspace',args);
+ assert.equal(moved.page.active,false);
+ assert.equal(moved.page.canClose,false);
+ assert.equal(reused.reused,true);
+ assert.equal(f.tabs.get(active.id).active,true);
+ assert.equal(f.calls.some(call=>call[0]==='update'),false);
+});
+
 test('move refuses another managed group and does not change user colors',async()=>{
  const f=await fixture(),one=await f.open('one'),two=await f.open('two');
  await assert.rejects(f.call('move_tab_to_workspace',{threadId:'two',...one.page,title:'Two'}),/PAGE_IN_ANOTHER_WORKSPACE/);
@@ -121,8 +133,21 @@ test('whole-group move changes window binding and screenshot selection restores 
  const f=await fixture(),{page}=await f.open();f.groups.get(page.groupId).windowId=2;f.tabs.get(page.tabId).windowId=2;
  const previous=f.add({windowId:2,active:true});const next=await f.open('root','second');assert.equal(next.page.windowId,2);
  const capture=await f.call('prepare_capture',{threadId:'root',...page});assert.equal(f.tabs.get(page.tabId).active,true);
- await f.call('finish_capture',{threadId:'root',token:capture.token});assert.equal(f.tabs.get(previous.id).active,true);
+ f.tabs.get(previous.id).targetId='replaced-target';
+ const result=await f.call('finish_capture',{threadId:'root',token:capture.token});
+ assert.equal(result.restoration,'RESTORED');
+ assert.equal(f.tabs.get(previous.id).active,true);
  assert.equal(f.windows.get(1).state,'minimized');assert.ok(f.calls.filter(c=>c[0]==='update').every(c=>!('focused' in c[2])));
+});
+
+test('capture leaves the selected page alone when the previous tab moved to another window',async()=>{
+ const f=await fixture(),previous=f.add({active:true}),{page}=await f.open();
+ const capture=await f.call('prepare_capture',{threadId:'root',...page});
+ f.tabs.get(previous.id).windowId=2;
+ const result=await f.call('finish_capture',{threadId:'root',token:capture.token});
+ assert.equal(result.restoration,'PREVIOUS_TAB_UNAVAILABLE');
+ assert.equal(f.tabs.get(page.tabId).active,true);
+ assert.deepEqual(f.calls.filter(call=>call[0]==='update'),[['update',page.tabId,{active:true}]]);
 });
 
 test('successful remove promise still requires observed disappearance',async()=>{
@@ -157,7 +182,9 @@ test('capture finish respects manual active selection and finalize never cleans 
  const f=await fixture(),blank=f.add({url:'about:blank',active:true}),{page}=await f.open(),manual=f.add();
  await f.call('finalize_open',{threadId:'root',...page,createdGroup:true});assert.equal(f.tabs.has(blank.id),true);
  const capture=await f.call('prepare_capture',{threadId:'root',...page});await f.chrome.tabs.update(manual.id,{active:true});
- await f.call('finish_capture',{threadId:'root',token:capture.token});assert.equal(f.tabs.get(manual.id).active,true);
+ const result=await f.call('finish_capture',{threadId:'root',token:capture.token});
+ assert.equal(result.restoration,'ACTIVE_TAB_CHANGED');
+ assert.equal(f.tabs.get(manual.id).active,true);
 });
 
 test('cross-group manual membership transfer revokes old access and protects new member',async()=>{
