@@ -61,7 +61,7 @@ Executing operations remain held. An unknown outcome starts a 60-second protecti
 
 `get_active_tab` reads metadata for the unique active tab in the most recently used normal Chrome window, even while Chrome lacks OS focus. Discovery grants no page-content access. Match that metadata to the user's task, then explicitly call `move_tab_to_workspace` with the exact candidate `pageId`.
 
-The move uses the original tab, preserving its current page state without cloning or navigation. It need not still be active. A nonempty family receives it in its existing group; an empty family creates a group from the tab. It becomes the active tab without bringing the OS window to the foreground. Another family's member or another caller's leased page cannot be taken.
+The move uses the original tab, preserving its current page state without cloning or navigation. It need not still be active. A nonempty family receives it in its existing group; an empty family creates a group from the tab. Chrome retains control of tab selection while the extension groups the tab. Another family's member or another caller's leased page cannot be taken.
 
 A successful explicit tab move hands its still-executing target lease to the new membership before returning a usable handle. Ordinary membership observation continues to revoke old references; this handoff cannot clear UNKNOWN or release cross-family execution occupancy.
 
@@ -71,7 +71,7 @@ Popups inherit the family only when their actual CDP opener maps to a current me
 
 ## Screenshots and shared resources
 
-Only screenshots hold the shared window capture queue. The extension verifies membership, records the previous active tab's exact target, activates the leased capture tab, and restores selection in `finally`. A manual switch during capture is respected. Restoring selection grants no content access to another tab.
+Only screenshots hold the shared window capture queue. The extension verifies membership, records the active Chrome tab ID in the capture window, and activates the leased capture tab when needed. Cleanup restores the original tab if it still belongs to that window and the capture tab is still active. Restoring selection changes only the selected tab. The broker's bounded diagnostic journal records `capture_tab_restoration` with the request ID and restoration result.
 
 No `Page.bringToFront` or OS-window restoration is used. In a minimized window, the official screenshot handler temporarily starts a 1×1 screencast in its page CDP session to keep frames available. Actual output comes from official page/element screenshot methods. Async cleanup is awaited; cancellation stops that frame producer once. Other windows do not start this screencast. Real 0.4 acceptance repeats this path in a disposable minimized window while preserving the shared window and OS foreground.
 

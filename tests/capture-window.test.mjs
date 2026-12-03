@@ -58,14 +58,16 @@ test('threads share one unfocused window with distinct groups and stable colorfu
  for(let i=0;i<10;i++)await open(call,'extra-'+i);assert.equal(windows.size,1);
 });
 test('capture restores the previous thread tab and collapsed target group',async()=>{
- const {call,tabs,groups}=await setup();const a=(await open(call,'A')).page;const b=(await open(call,'B')).page;
+ const {call,tabs,groups,chrome}=await setup();const a=(await open(call,'A')).page;const b=(await open(call,'B')).page;
+ await chrome.tabs.update(a.tabId,{active:true});
  groups.get(b.groupId).collapsed=true;
  const lease=await call('prepare_capture',{threadId:'B',tabId:b.tabId,targetId:b.targetId});assert.equal(tabs.get(b.tabId).active,true);
  await assert.rejects(call('finish_capture',{threadId:'A',token:lease.token}),/CAPTURE_NOT_OWNED/);
  await call('finish_capture',{threadId:'B',token:lease.token});assert.equal(tabs.get(a.tabId).active,true);assert.equal(groups.get(b.groupId).collapsed,true);
 });
 test('capture does not override manual tab selection or allow an overlapping capture',async()=>{
- const {call,tabs}=await setup();const a=(await open(call,'A')).page;const b=(await open(call,'B')).page;const ref=(await open(call,'A','reference')).page;
+ const {call,tabs,chrome}=await setup();const a=(await open(call,'A')).page;const b=(await open(call,'B')).page;const ref=(await open(call,'A','reference')).page;
+ await chrome.tabs.update(a.tabId,{active:true});
  const args={threadId:'B',tabId:b.tabId,targetId:b.targetId};const lease=await call('prepare_capture',args);
  await assert.rejects(call('prepare_capture',args),/CAPTURE_ALREADY_IN_PROGRESS/);
  tabs.get(b.tabId).active=false;tabs.get(ref.tabId).active=true;
@@ -85,7 +87,10 @@ test('capture preserves minimized windows, restores ordinary user tabs and grant
  await assert.rejects(call('check',{threadId:'A',tabId:1000,targetId:'target-1000'}),/PAGE_NOT_OWNED/);
  await assert.rejects(call('prepare_capture',{...args,threadId:'B'}),/PAGE_NOT_OWNED/);
  windows.set(999,{id:999,state:'minimized'});tabs.get(a.tabId).windowId=999;groups.get(a.groupId).windowId=999;
- const moved=await call('prepare_capture',args);await call('finish_capture',{threadId:'A',token:moved.token});assert.equal(windows.get(999).state,'minimized');assert.equal(updates.length,5);
+ tabs.get(a.tabId).active=true;
+ const moved=await call('prepare_capture',args);
+ const result=await call('finish_capture',{threadId:'A',token:moved.token});
+ assert.equal(result.restoration,'ALREADY_ACTIVE');assert.equal(windows.get(999).state,'minimized');assert.equal(updates.length,4);
 });
 test('first visit binds to the existing default window and keeps it despite focus changes',async()=>{
  const {call,tabs,windows}=await setup();windows.set(7,{id:7,state:'normal'});tabs.set(70,{id:70,windowId:7,groupId:-1,active:true});

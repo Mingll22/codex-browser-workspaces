@@ -560,15 +560,27 @@ test('live disconnected and switched-away controllers survive reload; a changed 
 });
 
 test('captures serialize and restore on failure while unrelated page work remains concurrent',async t=>{
- const {ws,bridge,upstream}=await setup(t);
+ const {ws,bridge,upstream,stateFile}=await setup(t);
+ const journal=new Journal(stateFile+'.events');
  const a=unwrap(await ws.call('ca','a','open_page',{url:'about:blank'})),b=unwrap(await ws.call('cb','b','open_page',{url:'about:blank'}));
  const gate=deferred(),started=deferred(),events=[],original=bridge.request.bind(bridge);
- bridge.request=async(method,args)=>{if(method==='prepare_capture'||method==='finish_capture')events.push(method+':'+args.threadId);return original(method,args);};
+ bridge.request=async(method,args)=>{
+  if(method==='prepare_capture'||method==='finish_capture')events.push(method+':'+args.threadId);
+  const result=await original(method,args);
+  return method==='finish_capture'?{...result,restoration:args.threadId==='a'?'RESTORED':'ACTIVE_TAB_CHANGED'}:result;
+ };
  upstream.call=async(name,args)=>{if(name==='take_screenshot'&&args.pageId===1){started.resolve();await gate.promise;throw new Error('SCREENSHOT_FAILED');}events.push(name+':'+args.pageId);return {content:[{type:'text',text:'ok'}]};};
- const first=ws.call('ca','a','take_screenshot',{pageId:a.pageId}),rejected=assert.rejects(first,/SCREENSHOT_FAILED/);await started.promise;
- const second=ws.call('cb','b','take_screenshot',{pageId:b.pageId});const c=unwrap(await ws.call('cc','c','open_page',{url:'about:blank'}));await ws.call('cc','c','evaluate_script',{pageId:c.pageId,function:'()=>true'});
+ const capture=(caller,pageId)=>operations.run({id:'capture-'+caller,signal:new AbortController().signal,deadline:Date.now()+10000},()=>ws.call('c'+caller,caller,'take_screenshot',{pageId},undefined,undefined,journal));
+ const first=capture('a',a.pageId),rejected=assert.rejects(first,/SCREENSHOT_FAILED/);await started.promise;
+ const second=capture('b',b.pageId);const c=unwrap(await ws.call('cc','c','open_page',{url:'about:blank'}));await ws.call('cc','c','evaluate_script',{pageId:c.pageId,function:'()=>true'});
  assert.equal(events.includes('prepare_capture:b'),false);assert.ok(events.includes('evaluate_script:3'));gate.resolve();await rejected;await second;
  assert.deepEqual(events.filter(event=>event.includes('capture:')),['prepare_capture:a','finish_capture:a','prepare_capture:b','finish_capture:b']);
+ await journal.flush();
+ const diagnostics=JSON.parse(await readFile(stateFile+'.events','utf8'));
+ assert.deepEqual(diagnostics.map(e=>[e.event,e.requestId,e.thread,e.code]),[
+  ['capture_tab_restoration','capture-a','a','RESTORED'],
+  ['capture_tab_restoration','capture-b','b','ACTIVE_TAB_CHANGED'],
+ ]);
 });
 
 test('opens never clean ordinary outside blank tabs, including after navigation failure',async t=>{

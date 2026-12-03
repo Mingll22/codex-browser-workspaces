@@ -78,7 +78,7 @@ export class Workspaces {
     }
     throw new OperationError('PAGE_NOT_OWNED',{reason:'PAGE_CLOSED_MOVED_OR_INVALID_REFERENCE',outcome:'NOT_STARTED',nextAction:'list_pages_then_read_fresh_state'});
   }
-  async call(connection:string,caller:string,name:string,args:Record<string,any>,owner?:ControllerProcess,clientCwd?:string):Promise<CallToolResult>{
+  async call(connection:string,caller:string,name:string,args:Record<string,any>,owner?:ControllerProcess,clientCwd?:string,journal?:Journal):Promise<CallToolResult>{
     const root=this.threads?.resolveRoot(caller)??caller;
     if(this.records[root])delete this.records[root].cleanupDone;
     const previous=this.controllers.attach(connection,caller);if(previous&&this.actors[previous])this.actors[previous].detachedAt=Date.now();
@@ -150,7 +150,24 @@ export class Workspaces {
         const invoke=async()=>{await this.check(root,known.generation,page);checkpoint();return this.upstream.call(name,translated,[page.targetId]);};
         let result;
         if(name==='take_screenshot'){
-          const capture=this.captures.catch(()=>{}).then(async()=>{checkpoint();await this.check(root,known.generation,page);const prepared=await this.bridge.request('prepare_capture',{threadId:root,tabId:page.tabId,targetId:page.targetId,membershipId:page.membershipId});try{return await invoke();}finally{await operations.exit(()=>this.bridge.request('finish_capture',{threadId:root,token:prepared.token}));}});this.captures=capture.then(()=>{},()=>{});result=await capture;
+          const capture=this.captures.catch(()=>{}).then(async()=>{
+            checkpoint();
+            await this.check(root,known.generation,page);
+            const prepared=await this.bridge.request('prepare_capture',{threadId:root,tabId:page.tabId,targetId:page.targetId,membershipId:page.membershipId});
+            try{return await invoke();}
+            finally{
+              const event={event:'capture_tab_restoration',requestId:operations.getStore()?.id,thread:caller,tool:name};
+              try{
+                const finished=await operations.exit(()=>this.bridge.request<{restoration?:string}>('finish_capture',{threadId:root,token:prepared.token}));
+                journal?.record({...event,code:finished.restoration??'UNREPORTED'});
+              }catch(error){
+                journal?.record({...event,code:'RESTORE_UNCONFIRMED'});
+                throw error;
+              }
+            }
+          });
+          this.captures=capture.then(()=>{},()=>{});
+          result=await capture;
         }else result=await invoke();
         await this.check(root,known.generation,page);return outputReferences(result,args.pageId,epoch,map.get(page.targetId)!);
       });
