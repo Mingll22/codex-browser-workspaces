@@ -55,7 +55,7 @@ The broker persists leases per exact target. A page operation acquires or renews
 
 Executing operations remain held. An unknown outcome starts a 60-second protection window. The broker then checks the original page queue when it has an exact receipt. Successful termination proof restores the ordinary lease rules. Each inconclusive check renews the protection for 60 seconds, up to three checks. The third inconclusive check restores the ordinary lease rules while the original outcome stays unknown. The broker persists the deadline and check count, and treats an operation interrupted by a broker restart as unknown. Browser mutations are never automatically replayed.
 
-`open_page(url, slot="main")` reuses only an explicitly managed, reusable slot. A matching URL does not reload; another URL navigates that managed page. A busy slot returns an error rather than stealing the sibling's page. Imported/manual pages never become an implicit `main` slot, and releasing a lease does not make them reusable. The default limit is eight pages per family, configurable up to 100.
+`open_page(url)` first looks for a managed page with the exact HTTP(S) URL, then uses the `main` slot. An existing explicit slot remains the navigation target. An unused slot name also reuses an exact URL match, returning the page's current slot without reloading it. Set `separate: true` with a new slot to open another copy for side-by-side work. A matching page held by a sibling returns a lease error when no eligible match is available. Imported and manual pages remain protected and outside automatic reuse. The default limit is eight pages per family, configurable up to 100.
 
 ## Discovering and importing a user tab
 

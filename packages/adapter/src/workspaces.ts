@@ -102,7 +102,7 @@ export class Workspaces {
       if(name==='open_page'||name==='move_tab_to_workspace')return this.lock('family:'+root,async()=>{
         const current=await this.listing(root),allowedTargetIds=current.pages.filter(page=>this.leases.view(this.key(root,current.generation,page),caller).visible).map(page=>page.targetId);
         let token:ReturnType<PageLeases['begin']>|undefined;
-        let result,unknown=false;
+        let result,unknown=false,reuseByUrl=false;
         let receipt:ExecutionReceipt|undefined;
         try{
           if(name==='move_tab_to_workspace'){
@@ -113,9 +113,26 @@ export class Workspaces {
             token=this.leases.begin(`${current.generation}/${targetId}`,caller,version);await this.persist();
             result=await this.bridge.request('move_tab_to_workspace',{threadId:root,tabId,targetId,title:this.displayTitle(root,clientCwd)});
           }else{
-            const existing=current.pages.find(page=>page.slot===(args.slot??'main')&&page.reusable);
+            const slot=args.slot??'main';
+            const named=current.pages.find(page=>page.slot===slot&&page.reusable);
+            // A new slot name alone does not need a second copy of the same page.
+            // An established explicit slot still controls where navigation goes.
+            const matches=(args.slot===undefined||!named)&&args.separate!==true&&args.url!=='about:blank'
+              ? current.pages.filter(page=>page.reusable&&page.url===args.url)
+              : [];
+            const matching=matches.find(page=>allowedTargetIds.includes(page.targetId))??matches[0];
+            const existing=matching??named;
             if(existing){const key=this.key(root,current.generation,existing);token=this.leases.begin(key,caller,this.leases.view(key,caller).version);await this.persist();}
-            result=await this.bridge.request('open',{threadId:root,slot:args.slot??'main',title:this.displayTitle(root,clientCwd),maxTabs:this.maxTabs,allowedTargetIds});
+            if(matching){
+              const checked=await this.check(root,current.generation,matching);
+              if(checked.page.url!==args.url){
+                throw new OperationError('PAGE_URL_CHANGED',{outcome:'NOT_STARTED',nextAction:'list_pages_then_read_fresh_state'});
+              }
+              reuseByUrl=true;
+              result={...checked,reused:true};
+            }else{
+              result=await this.bridge.request('open',{threadId:root,slot,title:this.displayTitle(root,clientCwd),maxTabs:this.maxTabs,allowedTargetIds});
+            }
           }
           await this.generation(root,result.generation);const page:Page=result.page,key=this.key(root,result.generation,page);
           if(name==='move_tab_to_workspace'){
@@ -126,7 +143,7 @@ export class Workspaces {
           token??=this.leases.begin(key,caller,this.leases.view(key,caller).version);await this.persist();
           const pageId=leasedPageHandle(result.generation,page.targetId,page.membershipId,token.version);
           if(name==='open_page'&&page.url!==args.url){const map=await this.upstream.mapping([page.targetId]);await this.check(root,result.generation,page);const response=await this.upstream.call('navigate_page',{pageId:map.get(page.targetId),url:args.url},[page.targetId]);if(response.isError)return outputReferences(response,pageId,this.upstream.epoch,map.get(page.targetId)!);}
-          const after=await this.check(root,result.generation,page);this.leases.validate(token);
+          const after=reuseByUrl?result:await this.check(root,result.generation,page);this.leases.validate(token);
           return textResult({pageId,url:after.page.url,slot:after.page.slot,reused:result.reused,canClose:after.page.canClose});
         }catch(error:any){
           unknown=error.details?.outcome==='UNKNOWN'||/OUTCOME_UNKNOWN|PAGE_CLOSE_PENDING/.test(error.message);

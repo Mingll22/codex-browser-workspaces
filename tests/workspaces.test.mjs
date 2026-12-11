@@ -158,6 +158,53 @@ test('an extension without the required page model is refused before any browser
  await assert.rejects(ws.call('c','a','list_pages',{}),/EXTENSION_UPGRADE_REQUIRED/);assert.equal(bridge.requests.length,0);
 });
 
+test('a new slot name reuses the exact URL without navigating or allocating a tab',async t=>{
+ const {ws,bridge,upstream}=await setup(t,{maxTabs:4});
+ const open=async args=>unwrap(await ws.call('c','a','open_page',args));
+ const url='https://example.org/replay?run=1#draft';
+ const first=await open({url,slot:'replay'});
+ await open({url:'https://example.org/home'});
+ const before=upstream.calls.length;
+ for(const args of [{url,slot:'today-replay'},{url}]){
+   assert.deepEqual(await open(args),{...first,reused:true});
+ }
+ assert.equal(bridge.opens,2);
+ assert.equal(upstream.calls.length,before);
+ const copy=await open({url,slot:'comparison',separate:true});
+ assert.notEqual(copy.pageId,first.pageId);
+ assert.equal(copy.reused,false);
+ assert.deepEqual(await open({url,slot:'comparison'}),{...copy,reused:true});
+ const otherRun=await open({url:'https://example.org/replay?run=2#draft',slot:'other-run'});
+ assert.equal(otherRun.reused,false);
+ assert.equal(bridge.opens,4);
+});
+
+test('same-URL reuse respects leases and excludes external pages',async t=>{
+ const {ws,bridge}=await setup(t,{families:{a:'root',b:'root'}});
+ const url='https://example.org/';
+ const external=bridge.create('root',{url,source:'external'});
+ const first=unwrap(await ws.call('ca','a','open_page',{url,slot:'reference'}));
+ assert.equal(first.reused,false);
+ await assert.rejects(ws.call('cb','b','open_page',{url,slot:'new-name'}),/PAGE_LEASE_BUSY/);
+ assert.equal(bridge.opens,1);
+ assert.equal(bridge.tabs.get(external.tabId).url,url);
+});
+
+test('a same-URL candidate that navigates after discovery is preserved',async t=>{
+ const {ws,bridge,upstream}=await setup(t);
+ const url='https://example.org/';
+ const page=bridge.create('a',{url,slot:'old'});
+ const request=bridge.request.bind(bridge);
+ bridge.request=async (method,args)=>{
+   if(method==='check')page.url='https://example.org/other';
+   return request(method,args);
+ };
+ await assert.rejects(ws.call('c','a','open_page',{url,slot:'new-name'}),/PAGE_URL_CHANGED/);
+ assert.equal(page.url,'https://example.org/other');
+ assert.equal(bridge.opens,0);
+ assert.equal(upstream.calls.length,0);
+});
+
 test('siblings share the root group and title; another root cannot operate its pages',async t=>{
  const {ws,bridge,upstream}=await setup(t,{families:{child:'root',sibling:'root'},title:root=>'[Project]Title of '+root});
  const page=unwrap(await ws.call('child-connection','child','open_page',{url:'about:blank'}));

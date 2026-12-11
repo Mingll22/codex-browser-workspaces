@@ -15,7 +15,7 @@ Page routing identifies a target; it does not establish which conversation owns 
 - One stable colored group per root conversation and its descendant agents, named `[Project]Root thread name`. Family resolution follows real Codex spawn edges; forks remain independent roots.
 - Current group members listed in Chrome order, filtered to available pages and this caller's leases; listing never claims a page.
 - Five-minute idle page leases, explicit `release_page`, and fresh versioned references after release or expiry.
-- Named managed slots such as `main` and `reference`; busy slots cannot be taken, and external pages never become an implicit slot.
+- Exact-URL reuse of managed pages, plus stable named slots for side-by-side work. Busy and external pages are protected.
 - Family-wide cleanup waits for every known controller to leave and its registered process to exit; idle and temporarily disconnected live processes keep pages.
 - Page, element, console and network references scoped to their owning page and connection generation.
 - Active-tab metadata discovery followed by an explicit move of the original tab, preserving page state without reload or cloning. External/manual transfers stay `canClose=false`.
