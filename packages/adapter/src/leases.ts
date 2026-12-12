@@ -44,12 +44,16 @@ export class PageLeases {
     if(this.available(row))return {visible:true,version:row.version+1,status:LeaseStatus.AVAILABLE};
     return {visible:row.owner===caller,version:row.version,status:row.unknown?LeaseStatus.UNKNOWN:LeaseStatus.OWNED,expiresAt:row.unknownCheck?.expiresAt??row.expiresAt};
   }
-  begin(key:string,caller:string,version:number){
+  lastUsed(key:string){return this.rows.get(key)?.lastUsed;}
+  begin(key:string,caller:string,version:number,repurpose=false){
     const old=this.rows.get(key),view=this.view(key,caller);
-    if(old?.executing&&old.expiresAt===0)throw new OperationError('PAGE_OPERATION_IN_PROGRESS',{outcome:'NOT_STARTED'});
+    if(old?.executing&&(repurpose||old.expiresAt===0))throw new OperationError('PAGE_OPERATION_IN_PROGRESS',{outcome:'NOT_STARTED'});
     if(old?.unknown)throw new OperationError('PAGE_EXECUTION_UNKNOWN',{outcome:'UNKNOWN',nextAction:'wait_3_minutes_then_list_pages'});
     if(!view.visible)throw new OperationError('PAGE_LEASE_BUSY',{outcome:'NOT_STARTED',nextAction:'list_pages'});
     if(view.version!==version)throw new OperationError('PAGE_LEASE_EXPIRED',{outcome:'NOT_STARTED',nextAction:'list_pages_then_read_fresh_state'});
+    // An AVAILABLE handle already advertises the next grant. Skip that
+    // version as well when a tab changes purpose, even for the same caller.
+    if(repurpose)version++;
     const now=this.now();
     const row=old&&old.version===version?old:{version,owner:caller,lastUsed:now,expiresAt:now+LEASE_MS,executing:0,unknown:false,membership:this.memberships.get(key)};
     row.owner=caller;row.lastUsed=now;row.expiresAt=now+LEASE_MS;row.executing++;this.rows.set(key,row);
