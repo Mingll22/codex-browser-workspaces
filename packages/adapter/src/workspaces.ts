@@ -15,6 +15,24 @@ interface Actor {root:string;detachedAt:number|null;owner?:ControllerProcess;clo
 interface Workspace {generation:string;closePending?:string;cleanupDone?:true|'protected-released'}
 interface ThreadDirectory {resolveRoot(caller:string):string;displayTitle(root:string,cwd?:string):string}
 export const textResult=(value:unknown):CallToolResult=>({content:[{type:'text',text:JSON.stringify(value)}]});
+const IDLE_SERVICE_MS=10*60_000;
+const KEEP_IDLE_TABS=2;
+function address(value:string){
+  const url=URL.parse(value);
+  if(!url||!['http:','https:'].includes(url.protocol))return;
+  const href=url.href;
+  if(url.hostname==='127.0.0.1'||url.hostname==='[::1]')url.hostname='localhost';
+  return {href,service:url.origin,path:url.pathname};
+}
+function ordinary(page:Page){
+  return page.reusable&&page.canClose&&!page.retained&&page.source==='managed';
+}
+function freeSlot(pages:Page[],base:string){
+  const used=new Set(pages.map(page=>page.slot));
+  let slot=base;
+  for(let n=2;used.has(slot);n++)slot=base.slice(0,76)+'-'+n;
+  return slot;
+}
 function executionReceipt(error:unknown,root:string,page:Page|undefined,tool:string):ExecutionReceipt|undefined{
   const op=operations.getStore();
   if(error instanceof UpstreamExecutionError&&op&&page){
@@ -60,6 +78,8 @@ export class Workspaces {
     const result=await this.bridge.request<{generation:string;pages:Page[];workspace?:any;runtime?:any}>('list',{threadId:root});await this.generation(root,result.generation);
     const current=new Set(result.pages.map(page=>this.remember(root,result.generation,page)));
     for(const [key,known] of this.pages)if(known.root===root&&!current.has(key)){this.pages.delete(key);this.leases.invalidate(key);}
+    const record=this.records[root];
+    if(record.closePending&&!result.pages.some(p=>p.targetId===record.closePending))delete record.closePending;
     return result;
   }
   async detach(connection:string){const caller=this.controllers.detach(connection);if(caller&&this.actors[caller]){this.actors[caller].detachedAt=Date.now();await this.persist();}}
@@ -77,6 +97,34 @@ export class Workspaces {
       known.page=checked.page;return {key,version,...known};
     }
     throw new OperationError('PAGE_NOT_OWNED',{reason:'PAGE_CLOSED_MOVED_OR_INVALID_REFERENCE',outcome:'NOT_STARTED',nextAction:'list_pages_then_read_fresh_state'});
+  }
+  private choosePage(root:string,generation:string,pages:Page[],caller:string,args:Record<string,any>){
+    const target=address(args.url);
+    if(!target&&args.url!=='about:blank')throw new Error('INVALID_TOOL_ARGUMENTS');
+    if(args.separate)return;
+    const candidates=pages.filter(page=>ordinary(page)&&page.targetId!==this.records[root].closePending);
+    if(!target){
+      const page=candidates.find(p=>p.slot===(args.slot??'main')&&p.url==='about:blank');
+      return page&&{page,reason:'same_slot'};
+    }
+    const matches=candidates.flatMap(page=>{
+      const current=address(page.url);
+      if(current?.service!==target.service)return [];
+      const key=this.key(root,generation,page),lease=this.leases.view(key,caller);
+      const named=args.slot===page.slot;
+      const exact=current.href===target.href;
+      const samePath=current.path===target.path;
+      // Same-caller continuity is limited to its named slot or a routine
+      // same-path visit. An unrelated visit needs an idle lease.
+      const continuing=named||(samePath&&args.slot===undefined);
+      if(!exact&&(page.active||!lease.visible||lease.status==='UNKNOWN'||(!continuing&&lease.status!=='AVAILABLE')))return [];
+      const reason=exact?'exact_url':samePath?'same_path':named?'same_slot':'idle_same_service';
+      const rank=exact?0:samePath?1:named?2:3;
+      return [{page,reason,rank,named,available:lease.visible&&lease.status!=='UNKNOWN',last:this.leases.lastUsed(key)??0}];
+    });
+    // Keep the existing busy error if every exact match is leased elsewhere.
+    return matches.sort((a,b)=>a.rank-b.rank||Number(b.available)-Number(a.available)||
+      Number(b.named)-Number(a.named)||a.last-b.last)[0];
   }
   async call(connection:string,caller:string,name:string,args:Record<string,any>,owner?:ControllerProcess,clientCwd?:string,journal?:Journal):Promise<CallToolResult>{
     const root=this.threads?.resolveRoot(caller)??caller;
@@ -97,12 +145,12 @@ export class Workspaces {
       if(name==='list_pages'){
         const {generation,pages,workspace,runtime}=await this.listing(root);
         await this.bridge.request('title',{threadId:root,title:this.displayTitle(root,clientCwd)});
-        return textResult({pages:pages.flatMap(page=>{const key=this.remember(root,generation,page),lease=this.leases.view(key,caller);return lease.visible?[{pageId:this.handle(root,generation,page,caller),position:page.position,title:page.title,url:page.url,active:page.active,slot:page.slot,retained:page.retained,canClose:page.canClose,reusable:page.reusable,source:page.source,lease:{status:lease.status,...('expiresAt' in lease?{expiresAt:lease.expiresAt}:{})}}]:[];}),workspace:workspace?{status:workspace.status,groupId:workspace.groupId}: {status:pages.length?'READY':'EMPTY'},runtime:{adapter:VERSION,upstream:'1.11.0',...runtime,cleanup:{enabled:this.closedThreadGraceMs!==null,controllerRegistered:!!owner,graceMs:this.closedThreadGraceMs}}});
+        return textResult({pages:pages.flatMap(page=>{const key=this.remember(root,generation,page),lease=this.leases.view(key,caller);return lease.visible?[{pageId:this.handle(root,generation,page,caller),position:page.position,title:page.title,url:page.url,active:page.active,slot:page.slot,retained:page.retained,canClose:page.canClose,reusable:ordinary(page),source:page.source,lease:{status:lease.status,...('expiresAt' in lease?{expiresAt:lease.expiresAt}:{})}}]:[];}),workspace:workspace?{status:workspace.status,groupId:workspace.groupId}: {status:pages.length?'READY':'EMPTY'},runtime:{adapter:VERSION,upstream:'1.11.0',...runtime,cleanup:{enabled:this.closedThreadGraceMs!==null,controllerRegistered:!!owner,graceMs:this.closedThreadGraceMs}}});
       }
       if(name==='open_page'||name==='move_tab_to_workspace')return this.lock('family:'+root,async()=>{
-        const current=await this.listing(root),allowedTargetIds=current.pages.filter(page=>this.leases.view(this.key(root,current.generation,page),caller).visible).map(page=>page.targetId);
+        const current=await this.listing(root);
         let token:ReturnType<PageLeases['begin']>|undefined;
-        let result,unknown=false,reuseByUrl=false;
+        let result,unknown=false,reason:string|undefined;
         let receipt:ExecutionReceipt|undefined;
         try{
           if(name==='move_tab_to_workspace'){
@@ -113,25 +161,18 @@ export class Workspaces {
             token=this.leases.begin(`${current.generation}/${targetId}`,caller,version);await this.persist();
             result=await this.bridge.request('move_tab_to_workspace',{threadId:root,tabId,targetId,title:this.displayTitle(root,clientCwd)});
           }else{
-            const slot=args.slot??'main';
-            const named=current.pages.find(page=>page.slot===slot&&page.reusable);
-            // A new slot name alone does not need a second copy of the same page.
-            // An established explicit slot still controls where navigation goes.
-            const matches=(args.slot===undefined||!named)&&args.separate!==true&&args.url!=='about:blank'
-              ? current.pages.filter(page=>page.reusable&&page.url===args.url)
-              : [];
-            const matching=matches.find(page=>allowedTargetIds.includes(page.targetId))??matches[0];
-            const existing=matching??named;
-            if(existing){const key=this.key(root,current.generation,existing);token=this.leases.begin(key,caller,this.leases.view(key,caller).version);await this.persist();}
-            if(matching){
-              const checked=await this.check(root,current.generation,matching);
-              if(checked.page.url!==args.url){
-                throw new OperationError('PAGE_URL_CHANGED',{outcome:'NOT_STARTED',nextAction:'list_pages_then_read_fresh_state'});
-              }
-              reuseByUrl=true;
-              result={...checked,reused:true};
+            const choice=this.choosePage(root,current.generation,current.pages,caller,args);
+            const existing=choice?.page;
+            reason=choice?.reason??(args.separate?'separate':'new');
+            if(existing){
+              const key=this.key(root,current.generation,existing);
+              const repurpose=reason!=='exact_url'&&args.url!=='about:blank';
+              token=this.leases.begin(key,caller,this.leases.view(key,caller).version,repurpose);
+              result={generation:current.generation,page:existing,reused:true};
             }else{
-              result=await this.bridge.request('open',{threadId:root,slot,title:this.displayTitle(root,clientCwd),maxTabs:this.maxTabs,allowedTargetIds});
+              const slot=freeSlot(current.pages,args.slot??'main');
+              result=await this.bridge.request('open',{threadId:root,slot,title:this.displayTitle(root,clientCwd),
+                maxTabs:this.maxTabs,allowedTargetIds:[]});
             }
           }
           await this.generation(root,result.generation);const page:Page=result.page,key=this.key(root,result.generation,page);
@@ -142,9 +183,24 @@ export class Workspaces {
           this.remember(root,result.generation,page);
           token??=this.leases.begin(key,caller,this.leases.view(key,caller).version);await this.persist();
           const pageId=leasedPageHandle(result.generation,page.targetId,page.membershipId,token.version);
-          if(name==='open_page'&&page.url!==args.url){const map=await this.upstream.mapping([page.targetId]);await this.check(root,result.generation,page);const response=await this.upstream.call('navigate_page',{pageId:map.get(page.targetId),url:args.url},[page.targetId]);if(response.isError)return outputReferences(response,pageId,this.upstream.epoch,map.get(page.targetId)!);}
-          const after=reuseByUrl?result:await this.check(root,result.generation,page);this.leases.validate(token);
-          return textResult({pageId,url:after.page.url,slot:after.page.slot,reused:result.reused,canClose:after.page.canClose});
+          const navigate=name==='open_page'&&reason!=='exact_url'&&page.url!==args.url;
+          const map=navigate?await this.upstream.mapping([page.targetId]):undefined;
+          let after=await this.check(root,result.generation,page);
+          this.leases.validate(token);
+          if(name==='open_page'&&(after.page.url!==page.url||!ordinary(after.page)||
+              (result.reused&&navigate&&after.page.active))){
+            throw new OperationError('PAGE_URL_CHANGED',{outcome:'NOT_STARTED',nextAction:'list_pages_then_read_fresh_state'});
+          }
+          if(map){
+            const upstreamId=map.get(page.targetId)!;
+            const response=await this.upstream.call('navigate_page',{pageId:upstreamId,url:args.url},[page.targetId]);
+            if(response.isError)return outputReferences(response,pageId,this.upstream.epoch,upstreamId);
+            after=await this.check(root,result.generation,page);
+            this.leases.validate(token);
+          }
+          this.remember(root,result.generation,after.page);
+          if(reason)journal?.record({event:'page_selected',requestId:operations.getStore()?.id,thread:caller,tool:name,code:reason});
+          return textResult({pageId,url:after.page.url,slot:after.page.slot,reused:result.reused,reason,canClose:after.page.canClose});
         }catch(error:any){
           unknown=error.details?.outcome==='UNKNOWN'||/OUTCOME_UNKNOWN|PAGE_CLOSE_PENDING/.test(error.message);
           receipt=executionReceipt(error,root,result?.page,name);
@@ -186,12 +242,15 @@ export class Workspaces {
           this.captures=capture.then(()=>{},()=>{});
           result=await capture;
         }else result=await invoke();
-        await this.check(root,known.generation,page);return outputReferences(result,args.pageId,epoch,map.get(page.targetId)!);
+        const after=await this.check(root,known.generation,page);
+        this.remember(root,known.generation,after.page);
+        return outputReferences(result,args.pageId,epoch,map.get(page.targetId)!);
       });
     });
   }
   private async check(root:string,generation:string,page:Pick<Page,'tabId'|'targetId'|'membershipId'>){const checked=await this.bridge.request('check',{threadId:root,tabId:page.tabId,targetId:page.targetId,membershipId:page.membershipId});if(checked.generation!==generation)throw new Error('WORKSPACE_RESTORE_REQUIRED');if(checked.page.membershipId!==page.membershipId)throw new OperationError('PAGE_REFERENCE_EXPIRED',{outcome:'UNKNOWN'});return checked;}
   private async operate(root:string,caller:string,known:{key:string;version:number;generation:string;page:Page},tool:string,fn:()=>Promise<CallToolResult>){
+    if(this.records[root].closePending===known.page.targetId)throw new OperationError('PAGE_CLOSE_PENDING',{outcome:'UNKNOWN'});
     const token=this.leases.begin(known.key,caller,known.version);let unknown=false;
     let receipt:ExecutionReceipt|undefined;
     try{await this.persist();await this.check(root,known.generation,known.page);const result=await fn();if(this.pages.has(known.key))this.leases.validate(token);return result;}
@@ -274,27 +333,78 @@ export class Workspaces {
       return {requestId:plan.requestId,originalOutcome:'UNKNOWN',execution:'TERMINATED',terminalEvidence:proof.terminalEvidence,upstreamEpoch:proof.epoch,upstreamPageId:proof.upstreamPageId,pageId:plan.pageId,pageBefore:known.page,closed,released:closed,lease:{...this.leases.snapshot()[known.key]},workspace:after.workspace,nativeListPages};
     });
   }
+  private idleSurplus(root:string,generation:string,pages:Page[],now:number){
+    const groups=new Map<string,{page:Page;last:number}[]>();
+    for(const page of pages){
+      const service=page.reusable&&address(page.url)?.service;
+      if(!service)continue;
+      const key=this.key(root,generation,page);
+      const last=this.leases.held(key)?now:this.leases.lastUsed(key);
+      if(last===undefined)continue;
+      const group=groups.get(service)??[];
+      group.push({page,last});
+      groups.set(service,group);
+    }
+    return [...groups.values()].flatMap(group=>{
+      if(group.length<=KEEP_IDLE_TABS||group.some(row=>now-row.last<IDLE_SERVICE_MS))return [];
+      return group.filter(row=>ordinary(row.page))
+        .sort((a,b)=>Number(b.page.active)-Number(a.page.active)||b.last-a.last)
+        .slice(KEEP_IDLE_TABS).filter(row=>!row.page.active).map(row=>row.page);
+    });
+  }
+  private async trimIdle(root:string,record:Workspace,now:number){
+    // The cached set only gates a Chrome read. Re-evaluate real membership and
+    // leases before each removal, including after a sibling used another page.
+    const cached=[...this.pages.values()].filter(p=>p.root===root&&p.generation===record.generation).map(p=>p.page);
+    if(cached.length<=KEEP_IDLE_TABS||!this.idleSurplus(root,record.generation,cached,now).length)return;
+    const {generation,pages}=await this.listing(root);
+    if(record.closePending)return;
+    while(pages.length>KEEP_IDLE_TABS){
+      const [page]=this.idleSurplus(root,generation,pages,now);
+      if(!page)break;
+      const key=this.key(root,generation,page);
+      record.closePending=page.targetId;
+      try{
+        const {closed}=await this.bridge.request('close_idle',{threadId:root,generation,tabId:page.tabId,
+          targetId:page.targetId,membershipId:page.membershipId,url:page.url});
+        delete record.closePending;
+        if(!closed)break;
+        this.leases.invalidate(key);
+        this.pages.delete(key);
+        pages.splice(pages.indexOf(page),1);
+      }catch(error:any){
+        if(error.details?.outcome==='NOT_STARTED')delete record.closePending;
+        await this.persist();
+        throw error;
+      }
+    }
+    await this.persist();
+  }
   async collect(now=Date.now()){
-    if(this.ttlMs===null&&this.closedThreadGraceMs===null)return;
     const errors:unknown[]=[];
     for(const root of Object.keys(this.records))try{await this.lock('family:'+root,async()=>{
       const record=this.records[root];
       // Old browser sessions still need explicit reset when a caller resumes.
       // They have no current ownership for background cleanup.
       if(record.generation!==this.bridge.generation||record.cleanupDone==='protected-released')return;
+      const actors=new Map(Object.entries(this.actors).filter(([,actor])=>actor.root===root));
+      if([...actors.keys()].some(caller=>this.controllers.attached(caller))){
+        await this.trimIdle(root,record,now);
+        return;
+      }
+      if(this.ttlMs===null&&this.closedThreadGraceMs===null)return;
       // A child may be the family's first browser caller. Its exit cannot prove
       // an unregistered root controller has ended; preserve that family.
       if(!this.actors[root])return;
-      const actors=new Map(Object.entries(this.actors).filter(([,actor])=>actor.root===root));if(!actors.size)return;
-      for(const [caller,actor] of actors){
-        if(this.controllers.attached(caller)||actor.detachedAt===null)return;
+      for(const actor of actors.values()){
+        if(actor.detachedAt===null)return;
         if(actor.owner){if(!controllerExited(actor.owner))return;if(actor.closedAt===undefined){actor.closedAt=now;await this.persist();return;}if(this.closedThreadGraceMs!==null&&now-actor.closedAt<this.closedThreadGraceMs)return;}
         else if(this.ttlMs===null||now-actor.detachedAt<this.ttlMs)return;
       }
       // Calls can register a new or replacement actor while a Chrome read is pending.
       const reattached=()=>Object.entries(this.actors).some(([caller,actor])=>actor.root===root&&(actor!==actors.get(caller)||this.controllers.attached(caller)));
       const {generation,pages}=await this.listing(root);
-      if(record.closePending&&pages.some(page=>page.targetId===record.closePending))return;delete record.closePending;
+      if(record.closePending)return;
       for(const page of pages){
         if(reattached())return;
         const key=this.key(root,generation,page);

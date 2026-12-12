@@ -331,14 +331,21 @@ async function handleCore(method,args) {
     await save();
     return {generation:state.generation};
   }
-  if(method==='close'||method==='retain'||method==='check') {
+  if(method==='close'||method==='close_idle'||method==='retain'||method==='check') {
     if(args.generation!==undefined&&args.generation!==state.generation)fail('WORKSPACE_RESTORE_REQUIRED');
     const own=await checkedPage(args);
-    if(method==='close') {
+    if(method==='close'||method==='close_idle') {
       if(!own.canClose)fail('PAGE_CLOSE_PROTECTED');
+      if(method==='close_idle'){
+        // User selection and navigation can change while membership is checked.
+        const tab=await chrome.tabs.get(own.tabId);
+        if(!own.reusable||own.retained||tab.active||tab.pendingUrl||tab.url!==args.url||
+           tab.groupId!==own.groupId||capture?.previousTabId===own.tabId)return {closed:false};
+      }
       await removeOwnedTab(own.tabId);
       await verifyClosed(own.tabId);
       revoke(args.threadId,String(own.tabId),'CLOSED');await save();
+      if(method==='close_idle')return {closed:true};
     } else if(method==='retain') {
       state.workspaces[args.threadId].tabs[own.tabId].retained=args.retained;await save();
     }

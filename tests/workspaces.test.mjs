@@ -68,6 +68,12 @@ class FakeBridge {
   if(!page)throw new Error('PAGE_NOT_OWNED');
   if(a.membershipId&&a.membershipId!==page.membershipId)throw new Error('PAGE_REFERENCE_EXPIRED');
   if(method==='ungroup'){assert.equal(a.generation,this.generation);assert.equal(page.canClose,false);assert.equal(page.retained,false);this.leave(a.threadId,page);}
+  if(method==='close_idle'){
+   assert.equal(a.generation,this.generation);
+   if(page.active||page.retained||!page.reusable||page.url!==a.url)return {closed:false};
+   this.leave(a.threadId,page,{close:true});
+   return {closed:true};
+  }
   if(method==='close'){if(!page.canClose)throw new Error('PAGE_CLOSE_PROTECTED');this.leave(a.threadId,page,{close:true});}
   if(method==='retain')page.retained=a.retained;
   if(method==='prepare_capture')return {generation:this.generation,token:'capture-'+a.threadId};
@@ -166,14 +172,14 @@ test('a new slot name reuses the exact URL without navigating or allocating a ta
  await open({url:'https://example.org/home'});
  const before=upstream.calls.length;
  for(const args of [{url,slot:'today-replay'},{url}]){
-   assert.deepEqual(await open(args),{...first,reused:true});
+   assert.deepEqual(await open(args),{...first,reused:true,reason:'exact_url'});
  }
  assert.equal(bridge.opens,2);
  assert.equal(upstream.calls.length,before);
  const copy=await open({url,slot:'comparison',separate:true});
  assert.notEqual(copy.pageId,first.pageId);
  assert.equal(copy.reused,false);
- assert.deepEqual(await open({url,slot:'comparison'}),{...copy,reused:true});
+ assert.deepEqual(await open({url,slot:'comparison'}),{...copy,reused:true,reason:'exact_url'});
  const otherRun=await open({url:'https://example.org/replay?run=2#draft',slot:'other-run'});
  assert.equal(otherRun.reused,false);
  assert.equal(bridge.opens,4);
@@ -426,7 +432,7 @@ test('stale lease moves are rejected before bridge mutation; failed slot reuse k
  await assert.rejects(ws.call('ca','a','move_tab_to_workspace',{pageId:page.pageId}),/PAGE_LEASE_EXPIRED/);
  assert.equal(bridge.requests.filter(request=>request.method==='move_tab_to_workspace').length,before);
  const original=bridge.request.bind(bridge);
- bridge.request=async(method,args)=>{if(method==='open')throw new OperationError('BRIDGE_DISCONNECTED',{outcome:'UNKNOWN'});return original(method,args);};
+ bridge.request=async(method,args)=>{if(method==='check')throw new OperationError('BRIDGE_DISCONNECTED',{outcome:'UNKNOWN'});return original(method,args);};
  await assert.rejects(ws.call('ca','a','open_page',{url:'about:blank'}),/BRIDGE_DISCONNECTED/);clock.advance(LEASE_MS*2);
  assert.equal(unwrap(await ws.call('ca','a','list_pages',{})).pages[0].lease.status,'UNKNOWN');assert.deepEqual(unwrap(await ws.call('cb','b','list_pages',{})).pages,[]);
 });
@@ -704,4 +710,168 @@ test('terminal read failure keeps the lease usable; uncertain write still blocks
  const fresh=unwrap(await restored.call('new','a','list_pages',{})).pages[0];
  assert.equal(fresh.lease.status,'UNKNOWN');
  await assert.rejects(restored.call('new','a','take_snapshot',{pageId:fresh.pageId}),/PAGE_EXECUTION_UNKNOWN/);
+});
+
+test('service reuse prioritizes exact URL, path, slot and oldest idle tab, without logging locations',async t=>{
+ const {ws,clock,bridge,upstream,stateFile}=await setup(t,{maxTabs:6});
+ const journal=new Journal(stateFile+'.events');
+ const open=async (url,slot,separate=false)=>unwrap(await ws.call('c','a','open_page',{url,slot,separate},undefined,undefined,journal));
+ const release=async page=>{await ws.call('c','a','release_page',{pageId:page.pageId});clock.advance(2000);};
+ const one=await open('http://localhost:24320/gallery','old');
+ const two=await open('http://127.0.0.1:24320/data','data',true);
+ const three=await open('http://localhost:24320/replay?batch=1#start','replay',true);
+ const target=p=>p.pageId.split(':')[2];
+ assert.equal(one.reason,'new');assert.equal(three.reason,'separate');
+ await release(one);await release(two);await release(three);
+ const listed=unwrap(await ws.call('c','a','list_pages',{})).pages;
+ const calls=upstream.calls.length;
+ const exact=await open(three.url,'data');
+ assert.equal(exact.reason,'exact_url');assert.equal(target(exact),target(three));
+ assert.equal(upstream.calls.length,calls);
+ await release(exact);
+ const current=unwrap(await ws.call('c','a','list_pages',{})).pages[2];
+ const next='http://[::1]:24320/replay?batch=2#finish';
+ const path=await open(next,'data');
+ assert.equal(path.reason,'same_path');assert.equal(target(path),target(three));
+ assert.equal(path.url,next);assert.equal(upstream.calls.at(-1).args.url,next);
+ for(const stale of [exact,current]){
+  await assert.rejects(ws.call('c','a','take_snapshot',{pageId:stale.pageId}),/PAGE_LEASE_EXPIRED/);
+ }
+ await assert.rejects(ws.call('c','a','click',{pageId:path.pageId,uid:current.pageId+'@e1@uid@1_2'}),/PAGE_NOT_OWNED/);
+ await release(path);
+ const named=await open('http://localhost:24320/features','data');
+ assert.equal(named.reason,'same_slot');assert.equal(target(named),target(two));
+ const idle=await open('http://127.0.0.1:24320/other','fresh');
+ assert.equal(idle.reason,'idle_same_service');assert.equal(target(idle),target(one));
+ assert.notEqual(idle.pageId,listed[0].pageId);
+ assert.equal(bridge.opens,3);
+ await journal.flush();
+ assert.equal(journal.recent('a').at(-1).code,'idle_same_service');
+ assert.doesNotMatch(await readFile(stateFile+'.events','utf8'),/localhost|127\.0\.0\.1|batch=/);
+});
+
+test('service boundaries, occupied slots and explicit copies never redirect an unrelated tab',async t=>{
+ const {ws,bridge,clock}=await setup(t,{maxTabs:8});
+ const url='http://localhost:3000/';
+ const open=async args=>unwrap(await ws.call('c','a','open_page',args));
+ const first=await open({url});
+ const second=await open({url,separate:true});
+ const third=await open({url,separate:true,slot:'main'});
+ assert.equal(new Set([first.slot,second.slot,third.slot]).size,3);
+ clock.advance(LEASE_MS);
+ for(const other of ['https://localhost:3000/','http://localhost:3001/','http://example.test:3000/']){
+  assert.equal((await open({url:other,slot:'main'})).reason,'new');
+ }
+ assert.equal(bridge.tabs.get(1).url,url);
+ assert.equal(bridge.opens,6);
+});
+
+test('only idle ordinary background pages participate in automatic navigation',async t=>{
+ const {ws,bridge,clock}=await setup(t,{maxTabs:9,families:{b:'a'}});
+ const base='http://localhost:3000/';
+ const open=async (id,slot)=>unwrap(await ws.call(id,id,'open_page',{url:base+slot,slot,separate:true}));
+ const active=await open('a','active'),keep=await open('a','keep'),unknown=await open('a','unknown');
+ bridge.tabs.get(1).active=true;
+ await ws.call('a','a','set_page_retention',{pageId:keep.pageId,retained:true});
+ const token=ws.leases.begin('g1/t3','a',1);ws.leases.finish(token,true);
+ clock.advance(LEASE_MS);
+ await open('b','sibling');await open('a','working');
+ bridge.create('a',{source:'external',url:base+'external'});
+ bridge.create('a',{source:'popup',reusable:false,url:base+'popup'});
+ const opened=unwrap(await ws.call('a','a','open_page',{url:base+'next',slot:'active'}));
+ assert.equal(opened.reason,'new');
+ assert.deepEqual(bridge.rows.get('a').slice(0,3).map(x=>x.url),[active.url,keep.url,unknown.url]);
+ assert.equal(bridge.opens,6);
+});
+
+test('a matching slot cannot navigate a tab activated while mapping',async t=>{
+ const {ws,bridge,upstream}=await setup(t);
+ const first=unwrap(await ws.call('a','a','open_page',{url:'http://localhost:3000/a',slot:'edit'}));
+ const mapping=upstream.mapping;
+ upstream.mapping=async ids=>{bridge.tabs.get(1).active=true;return mapping(ids);};
+ await assert.rejects(ws.call('a','a','open_page',{url:'http://localhost:3000/b',slot:'edit'}),/PAGE_URL_CHANGED/);
+ assert.equal(bridge.tabs.get(1).url,first.url);
+ assert.equal(upstream.calls.length,1);
+});
+
+test('an attached family trims idle services independently after ten minutes and keeps selected and recent tabs',async t=>{
+ const {ws,bridge,clock}=await setup(t,{maxTabs:9});
+ const urls=['localhost:3000/a','127.0.0.1:3000/b','[::1]:3000/c','localhost:3000/d','localhost:3000/e','localhost:4000/a','localhost:4000/b','localhost:4000/c'];
+ for(const url of urls){
+  clock.advance(1000);
+  const page=unwrap(await ws.call('a','a','open_page',{url:'http://'+url,separate:true}));
+  if(url.endsWith('/d'))await ws.call('a','a','set_page_retention',{pageId:page.pageId,retained:true});
+ }
+ bridge.tabs.get(1).active=true;
+ bridge.create('a',{source:'external',url:'http://localhost:3000/manual'});
+ const before=bridge.requests.length;
+ clock.advance(600000-3001);await ws.collect(clock.now());
+ assert.equal(bridge.requests.length,before);
+ clock.advance(1);await ws.collect(clock.now());
+ assert.deepEqual([...bridge.tabs.keys()],[1,4,5,6,7,8,9]);
+ clock.advance(3000);await ws.collect(clock.now());
+ assert.deepEqual([...bridge.tabs.keys()],[1,4,5,7,8,9]);
+ assert.equal(ws.controllers.attached('a'),true);
+ const count=bridge.requests.length;
+ await ws.collect(clock.now());assert.equal(bridge.requests.length,count);
+});
+
+test('live trimming defers on execution, UNKNOWN and new work arriving during discovery',async t=>{
+ const {ws,bridge,clock}=await setup(t,{maxTabs:4});
+ for(const path of ['a','b','c'])await ws.call('c','a','open_page',{url:'http://localhost/'+path,separate:true});
+ const token=ws.leases.begin('g1/t3','a',1);
+ clock.advance(600000);await ws.collect(clock.now());
+ assert.equal(bridge.tabs.size,3);
+ ws.leases.finish(token,true);await ws.collect(clock.now());
+ assert.equal(bridge.tabs.size,3);
+ ws.leases.reconcile(token,ws.leases.lastUsed(token.key));clock.advance(600000);
+ const gate=deferred(),started=deferred(),request=bridge.request.bind(bridge);
+ bridge.request=async(method,args)=>{
+   if(method==='list'){started.resolve();await gate.promise;}
+   return request(method,args);
+ };
+ const collected=ws.collect(clock.now());await started.promise;
+ const fresh=ws.leases.begin('g1/t2','other',ws.leases.view('g1/t2','other').version);
+ ws.leases.finish(fresh);gate.resolve();await collected;
+ assert.equal(bridge.tabs.size,3);
+ assert.equal(bridge.requests.some(x=>x.method==='close_idle'),false);
+});
+
+test('routine query and fragment changes update the same target and invalidate prior page handles',async t=>{
+ const {ws,bridge,upstream}=await setup(t);
+ const open=async url=>unwrap(await ws.call('c','a','open_page',{url}));
+ const first=await open('http://localhost/replay?batch=1');
+ const second=await open('http://localhost/replay?batch=2');
+ const third=await open('http://localhost/replay?batch=2#details');
+ assert.equal(bridge.opens,1);
+ assert.equal(second.reason,'same_path');assert.equal(third.reason,'same_path');
+ assert.equal(upstream.calls.at(-1).args.url,third.url);
+ await assert.rejects(ws.call('c','a','take_snapshot',{pageId:second.pageId}),/PAGE_LEASE_EXPIRED/);
+ await assert.rejects(ws.call('c','a','release_page',{pageId:first.pageId}),/PAGE_LEASE_EXPIRED/);
+});
+
+test('a pending automatic close blocks a competing page operation and is never repeated',async t=>{
+ const {ws,bridge,clock,make}=await setup(t,{maxTabs:4});
+ for(const path of ['a','b','c']){
+  await ws.call('c','a','open_page',{url:'http://localhost/'+path,separate:true});
+  clock.advance(1000);
+ }
+ clock.advance(600000);
+ const [old]=unwrap(await ws.call('c','a','list_pages',{})).pages;
+ const gate=deferred(),started=deferred(),request=bridge.request.bind(bridge);
+ let closes=0;
+ bridge.request=async(method,args)=>{
+   if(method==='close_idle'){
+    closes++;started.resolve();await gate.promise;
+    throw new OperationError('PAGE_CLOSE_PENDING',{outcome:'UNKNOWN'});
+   }
+   return request(method,args);
+ };
+ const collecting=ws.collect(clock.now());await started.promise;
+ await assert.rejects(ws.call('c','a','take_snapshot',{pageId:old.pageId}),/PAGE_CLOSE_PENDING/);
+ gate.resolve();await assert.rejects(collecting,/PAGE_CLOSE_PENDING/);
+ await ws.collect(clock.now());
+ const restored=make();await restored.load();await restored.call('d','a','list_pages',{});
+ await restored.collect(clock.now());
+ assert.equal(closes,1);
 });

@@ -55,7 +55,17 @@ The broker persists leases per exact target. A page operation acquires or renews
 
 Executing operations remain held. An unknown outcome starts a 60-second protection window. The broker then checks the original page queue when it has an exact receipt. Successful termination proof restores the ordinary lease rules. Each inconclusive check renews the protection for 60 seconds, up to three checks. The third inconclusive check restores the ordinary lease rules while the original outcome stays unknown. The broker persists the deadline and check count, and treats an operation interrupted by a broker restart as unknown. Browser mutations are never automatically replayed.
 
-`open_page(url)` first looks for a managed page with the exact HTTP(S) URL, then uses the `main` slot. An existing explicit slot remains the navigation target. An unused slot name also reuses an exact URL match, returning the page's current slot without reloading it. Set `separate: true` with a new slot to open another copy for side-by-side work. A matching page held by a sibling returns a lease error when no eligible match is available. Imported and manual pages remain protected and outside automatic reuse. The default limit is eight pages per family, configurable up to 100.
+### Opening a managed page
+
+For local apps prefer `localhost` unless the user, project or session specifies a host. A service is an HTTP(S) origin within the current family. Only for candidate matching, `localhost`, `127.0.0.1` and `[::1]` share a host key. Protocol and effective port still matter. Navigation uses the requested URL, including host, query and fragment. No DNS lookup or cookie migration is involved.
+
+`open_page` reports its decision in `reason` and the bounded journal. The journal records the reason without addresses or page content.
+
+1. An `exact_url` match continues without a reload. A matching slot breaks ties. If all exact matches are busy, the existing lease error applies.
+2. Prefer `same_path` ignoring query and fragment, then `same_slot` for an explicit slot, then the least recently used eligible tab (`idle_same_service`). A tab held by the caller can continue through its explicit slot or a same-path request without a slot. Otherwise release it with `release_page` or wait for lease expiry. No automatic navigation of selected, retained, external or popup tabs.
+3. With no match the result is `new`. Use `separate: true` for a distinct copy even with a missing or occupied slot (`separate`). The default family limit remains eight pages, configurable up to 100. Blank pages only match blank pages in the requested or default slot.
+
+Use the returned slot and pageId. Repurposing an existing tab invalidates both prior grants and previously listed available references. Read the new page state before acting.
 
 ## Discovering and importing a user tab
 
@@ -87,9 +97,11 @@ A broker reconnect preserves receipts when the extension generation is unchanged
 
 ## Family cleanup and shared browser state
 
+While a family is attached, the existing collector trims each service after ten minutes without page operations. Listing does not renew activity. It keeps the selected tab and most recently used ordinary pages, up to two in total. Retained pages are outside this count. A held lease, execution or UNKNOWN defers trimming that service. The broker uses cached metadata only to decide whether to refresh current membership. The extension checks identity, selection, protection and URL again before removal. An uncertain close is never replayed while the target remains present.
+
 Process-exit cleanup is family-wide. Stdio adapters register their PID; the broker records Linux process start time and associates that lifetime with a verified caller. One child's exit cannot close pages while any known family controller remains attached or its registered process remains alive. Root-cache membership does not imply controller activity. If a child was the first browser caller and the root has never registered a controller, its exit cannot prove the family has ended; automatic cleanup conservatively preserves that group.
 
-After every known caller is detached and its exact process has exited, cleanup waits `closedThreadGraceMs` (30000 by default). Its periodic check uses process lifetime, not time since the last browser call. A host that keeps stdio alive does not produce an exit signal. Cleanup closes eligible managed pages and ungroups eligible external pages in place, preserving their original tabs. Chrome removes an empty group automatically. Retained pages stay grouped, and active leases, executions and unknown outcomes defer either action on those pages. The broker revisits groups previously marked complete by versions that left protected pages grouped. Records from an earlier browser session still require explicit reset when resumed.
+After every known caller is detached and its exact process has exited, cleanup waits `closedThreadGraceMs` (30000 by default). Process lifetime determines eligibility for this exit cleanup. A host that keeps stdio alive does not produce an exit signal. Cleanup closes eligible managed pages and ungroups eligible external pages in place, preserving their original tabs. Chrome removes an empty group automatically. Retained pages stay grouped, and active leases, executions and unknown outcomes defer either action on those pages. The broker revisits groups previously marked complete by versions that left protected pages grouped. Records from an earlier browser session still require explicit reset when resumed.
 
 Set `closedThreadGraceMs` to `null` to disable process-exit cleanup. Historical workspaces without registration remain untouched unless the optional `detachedTtlMs` policy is explicitly enabled; that policy never expires a known live caller. A broker restart alone does not prove exit. PID/start-time evidence is never a substitute for thread identity, current membership or a lease.
 

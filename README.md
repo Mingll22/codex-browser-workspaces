@@ -15,8 +15,8 @@ Page routing identifies a target; it does not establish which conversation owns 
 - One stable colored group per root conversation and its descendant agents, named `[Project]Root thread name`. Family resolution follows real Codex spawn edges; forks remain independent roots.
 - Current group members listed in Chrome order, filtered to available pages and this caller's leases; listing never claims a page.
 - Five-minute idle page leases, explicit `release_page`, and fresh versioned references after release or expiry.
-- Exact-URL reuse of managed pages, plus stable named slots for side-by-side work. Busy and external pages are protected.
-- Family-wide cleanup waits for every known controller to leave and its registered process to exit; idle and temporarily disconnected live processes keep pages.
+- Managed tabs are reused within a service by URL, path, slot preference and idle time. Prefer localhost for local apps unless an existing address is required. Use `separate: true` to open a distinct copy.
+- After ten quiet minutes per service, an attached family keeps up to two ordinary tabs, favoring the selected and most recently used. Mark long-lived work with `set_page_retention`. Family exit cleanup still waits for all known controllers to leave and their registered processes to exit.
 - Page, element, console and network references scoped to their owning page and connection generation.
 - Active-tab metadata discovery followed by an explicit move of the original tab, preserving page state without reload or cloning. External/manual transfers stay `canClose=false`.
 - Real Chrome group membership is authoritative. Manual moves and closes are accepted; missing pages are never revived. Popups use their actual CDP opener.

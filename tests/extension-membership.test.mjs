@@ -221,3 +221,20 @@ test('broker badge updates do not scan groups while popup is closed; popup count
  assert.deepEqual(Array.from((await f.api.status(false)).workspaces,row=>row.mcpConnections),[null,null]);
  await assert.rejects(f.api.receiveStatus({...snapshot,workspaceMcpConnections:{root:-1}}),/BROKER_STATUS_INVALID/);
 });
+
+test('idle close rechecks the selected tab, URL, membership and retention inside the extension',async()=>{
+ const f=await fixture(),{generation,page}=await f.open();
+ const args={threadId:'root',generation,...page},tab=f.tabs.get(page.tabId);
+ await assert.rejects(f.call('close_idle',{...args,generation:'stale'}),/WORKSPACE_RESTORE_REQUIRED/);
+ await assert.rejects(f.call('close_idle',{...args,membershipId:'stale'}),/PAGE_NOT_OWNED/);
+ await f.call('retain',{...args,retained:true});
+ assert.equal((await f.call('close_idle',args)).closed,false);
+ await f.call('retain',{...args,retained:false});
+ tab.active=true;
+ assert.equal((await f.call('close_idle',args)).closed,false);
+ tab.active=false;tab.url='https://changed.test/';
+ assert.equal((await f.call('close_idle',args)).closed,false);
+ assert.equal(f.tabs.size,1);
+ assert.equal((await f.call('close_idle',{...args,url:tab.url})).closed,true);
+ assert.equal(f.tabs.size,0);
+});
