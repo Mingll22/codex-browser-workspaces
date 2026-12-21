@@ -13,6 +13,12 @@ import type {Journal} from './journal.js';
 export interface ExecutionRecovery {root:string;pageId:string;requestId:string;tool:string;lastUsed:number;closePage:boolean;upstreamPid:number}
 interface Actor {root:string;detachedAt:number|null;owner?:ControllerProcess;closedAt?:number}
 interface Workspace {generation:string;closePending?:string;cleanupDone?:true|'protected-released'}
+interface WorkspaceListing {
+  generation:string;
+  pages:Page[];
+  workspace?:{status:string;groupId:number|null;restored?:boolean};
+  runtime?:Record<string,unknown>;
+}
 interface ThreadDirectory {resolveRoot(caller:string):string;displayTitle(root:string,cwd?:string):string}
 export const textResult=(value:unknown):CallToolResult=>({content:[{type:'text',text:JSON.stringify(value)}]});
 const IDLE_SERVICE_MS=10*60_000;
@@ -72,20 +78,44 @@ export class Workspaces {
   private displayTitle(root:string,cwd?:string){const old=this.titles.get(root);if(old&&old.until>Date.now())return old.value;const value=this.threads?this.threads.displayTitle(root,cwd):this.title(root,cwd);this.titles.set(root,{value,until:Date.now()+2000});return value;}
   private key(root:string,generation:string,page:Page){return `${generation}/${page.targetId}`;}
   private remember(root:string,generation:string,page:Page){const key=this.key(root,generation,page);this.leases.bind(key,`${root}/${page.membershipId}`);this.pages.set(key,{root,generation,page});return key;}
-  private handle(root:string,generation:string,page:Page,caller:string){const key=this.remember(root,generation,page);return leasedPageHandle(generation,page.targetId,page.membershipId,this.leases.view(key,caller).version);}
-  private async generation(root:string,generation:string){const record=this.records[root];if(record&&record.generation!==generation)throw new Error('WORKSPACE_RESTORE_REQUIRED');if(!record){this.records[root]={generation};await this.persist();}}
-  private async listing(root:string){
-    const result=await this.bridge.request<{generation:string;pages:Page[];workspace?:any;runtime?:any}>('list',{threadId:root});await this.generation(root,result.generation);
-    const current=new Set(result.pages.map(page=>this.remember(root,result.generation,page)));
-    for(const [key,known] of this.pages)if(known.root===root&&!current.has(key)){this.pages.delete(key);this.leases.invalidate(key);}
+  private async listing(root:string,mode:'resume'|'reset'|'observe'='observe'){
+    const result=await this.bridge.request<WorkspaceListing>('list',{threadId:root});
+    const {generation,workspace,pages}=result,previous=this.records[root];
+    // Only a fresh list from the connected extension can attest a binding.
+    // Background cleanup and replies to mutations cannot advance a generation.
+    if(generation!==this.bridge.generation)throw new Error('WORKSPACE_RESTORE_REQUIRED');
+    const restored=workspace?.restored===true&&workspace.groupId!==null&&
+      Number.isSafeInteger(workspace.groupId)&&workspace.groupId>=0;
+    const changed=previous?.generation!==generation;
+    if(mode==='reset'&&(!changed||restored))throw new Error('WORKSPACE_RESTORE_NOT_REQUIRED');
+    if(changed){
+      if(previous&&mode!=='reset'&&(mode!=='resume'||!restored))throw new Error('WORKSPACE_RESTORE_REQUIRED');
+      if(restored&&pages.some(page=>page.groupId!==workspace.groupId||page.source!=='external'||
+          page.protected!==true||page.canClose!==false||page.reusable!==false||page.slot!==null)){
+        throw new Error('WORKSPACE_RESTORE_CONFLICT');
+      }
+      this.records[root]={generation,closePending:previous?.closePending};
+    }
     const record=this.records[root];
-    if(record.closePending&&!result.pages.some(p=>p.targetId===record.closePending))delete record.closePending;
-    return result;
+    if(record.closePending&&!pages.some(p=>p.targetId===record.closePending))delete record.closePending;
+    const current=new Set(pages.map(page=>this.remember(root,generation,page)));
+    for(const [key,known] of this.pages)if(known.root===root&&!current.has(key)){
+      this.pages.delete(key);
+      if(known.generation===generation)this.leases.invalidate(key);
+    }
+    if(changed)await this.persist();
+    return {...result,restored};
   }
   async detach(connection:string){const caller=this.controllers.detach(connection);if(caller&&this.actors[caller]){this.actors[caller].detachedAt=Date.now();await this.persist();}}
   private async known(root:string,caller:string,pageId:string){
+    const currentGeneration=this.records[root]?.generation;
+    const suppliedGeneration=/^p:([^:]+):/.exec(pageId)?.[1];
+    if(currentGeneration&&suppliedGeneration&&suppliedGeneration!==currentGeneration){
+      throw new OperationError('PAGE_REFERENCE_EXPIRED',{outcome:'NOT_STARTED',nextAction:'list_pages_then_read_fresh_state'});
+    }
     for(const [key,known] of this.pages){
       if(known.root!==root)continue;
+      if(known.generation!==this.bridge.generation)continue;
       const prefix=leasedPageHandle(known.generation,known.page.targetId,known.page.membershipId,0).slice(0,-1);
       if(!pageId.startsWith(prefix))continue;
       const version=Number(pageId.slice(prefix.length));if(!Number.isSafeInteger(version)||version<1)break;
@@ -134,21 +164,36 @@ export class Workspaces {
     return this.lock('caller:'+caller,async()=>{
       if(this.bridge.extensionVersion&&this.bridge.pageModelVersion!==2)throw new Error('EXTENSION_UPGRADE_REQUIRED');
       if(name==='reset_workspace'){
-        if(args.acknowledgeLostPages!==true)throw new Error('RESTORE_ACKNOWLEDGEMENT_REQUIRED');const ping=await this.bridge.request('ping');
-        if(this.records[root]?.generation===ping.generation)throw new Error('WORKSPACE_RESTORE_NOT_REQUIRED');
-        this.records[root]={generation:ping.generation};await this.persist();return textResult({reset:true});
+        if(args.acknowledgeLostPages!==true)throw new Error('RESTORE_ACKNOWLEDGEMENT_REQUIRED');
+        return this.lock('family:'+root,async()=>{
+          // Chrome may have finished restoring the group since the last list.
+          await this.listing(root,'reset');
+          return textResult({reset:true});
+        });
       }
       if(name==='get_active_tab'){
         const result=await this.bridge.request('get_active_tab');const page=result.page;
         return textResult({page:page?{pageId:`candidate:${result.generation}:${page.targetId}:${page.tabId}`,title:page.title,url:page.url,active:page.active}:null});
       }
       if(name==='list_pages'){
-        const {generation,pages,workspace,runtime}=await this.listing(root);
+        const {generation,pages,workspace,runtime,restored}=await this.listing(root,'resume');
         await this.bridge.request('title',{threadId:root,title:this.displayTitle(root,clientCwd)});
-        return textResult({pages:pages.flatMap(page=>{const key=this.remember(root,generation,page),lease=this.leases.view(key,caller);return lease.visible?[{pageId:this.handle(root,generation,page,caller),position:page.position,title:page.title,url:page.url,active:page.active,slot:page.slot,retained:page.retained,canClose:page.canClose,reusable:ordinary(page),source:page.source,lease:{status:lease.status,...('expiresAt' in lease?{expiresAt:lease.expiresAt}:{})}}]:[];}),workspace:workspace?{status:workspace.status,groupId:workspace.groupId}: {status:pages.length?'READY':'EMPTY'},runtime:{adapter:VERSION,upstream:'1.11.0',...runtime,cleanup:{enabled:this.closedThreadGraceMs!==null,controllerRegistered:!!owner,graceMs:this.closedThreadGraceMs}}});
+        if(generation!==this.bridge.generation)throw new Error('WORKSPACE_RESTORE_REQUIRED');
+        return textResult({
+          pages:pages.flatMap(page=>{
+            const lease=this.leases.view(this.key(root,generation,page),caller);
+            if(!lease.visible)return [];
+            return [{pageId:leasedPageHandle(generation,page.targetId,page.membershipId,lease.version),
+              position:page.position,title:page.title,url:page.url,active:page.active,slot:page.slot,
+              retained:page.retained,canClose:page.canClose,reusable:ordinary(page),source:page.source,
+              lease:{status:lease.status,...('expiresAt' in lease?{expiresAt:lease.expiresAt}:{})}}];
+          }),
+          workspace:workspace?{status:workspace.status,groupId:workspace.groupId,...(restored?{restored:true}:{})}:{status:pages.length?'READY':'EMPTY'},
+          runtime:{adapter:VERSION,upstream:'1.11.0',...runtime,cleanup:{enabled:this.closedThreadGraceMs!==null,controllerRegistered:!!owner,graceMs:this.closedThreadGraceMs}},
+        });
       }
       if(name==='open_page'||name==='move_tab_to_workspace')return this.lock('family:'+root,async()=>{
-        const current=await this.listing(root);
+        const current=await this.listing(root,'resume');
         let token:ReturnType<PageLeases['begin']>|undefined;
         let result,unknown=false,reason:string|undefined;
         let receipt:ExecutionReceipt|undefined;
@@ -175,7 +220,8 @@ export class Workspaces {
                 maxTabs:this.maxTabs,allowedTargetIds:[]});
             }
           }
-          await this.generation(root,result.generation);const page:Page=result.page,key=this.key(root,result.generation,page);
+          if(result.generation!==current.generation||result.generation!==this.bridge.generation)throw new Error('WORKSPACE_RESTORE_REQUIRED');
+          const page:Page=result.page,key=this.key(root,result.generation,page);
           if(name==='move_tab_to_workspace'){
             if(token!.key!==key)throw new OperationError('PAGE_REFERENCE_EXPIRED',{outcome:'UNKNOWN',nextAction:'list_pages_then_read_fresh_state'});
             this.leases.rebind(token!,`${root}/${page.membershipId}`);
@@ -384,8 +430,7 @@ export class Workspaces {
     const errors:unknown[]=[];
     for(const root of Object.keys(this.records))try{await this.lock('family:'+root,async()=>{
       const record=this.records[root];
-      // Old browser sessions still need explicit reset when a caller resumes.
-      // They have no current ownership for background cleanup.
+      // An earlier session grants no cleanup authority until a caller resumes.
       if(record.generation!==this.bridge.generation||record.cleanupDone==='protected-released')return;
       const actors=new Map(Object.entries(this.actors).filter(([,actor])=>actor.root===root));
       if([...actors.keys()].some(caller=>this.controllers.attached(caller))){
