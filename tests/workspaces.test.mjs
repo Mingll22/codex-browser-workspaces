@@ -47,7 +47,7 @@ class FakeBridge {
   if(method==='title'){const group=this.groups.get(a.threadId);if(group)group.title=a.title;return {};}
   if(method==='finish_capture')return {generation:this.generation};
   if(method==='list')return {generation:this.generation,pages:pages.map((page,i)=>({...structuredClone(page),position:i+1})),
-   workspace:{status:pages.length?'READY':this.groups.has(a.threadId)?'GROUP_PRESENT':'EMPTY',groupId:this.groups.get(a.threadId)?.id??null},runtime:{extension:this.extensionVersion}};
+   workspace:{status:pages.length?'READY':this.groups.has(a.threadId)?'GROUP_PRESENT':'EMPTY',groupId:this.groups.get(a.threadId)?.id??null,restored:this.groups.get(a.threadId)?.restored},runtime:{extension:this.extensionVersion}};
   if(method==='open'){
    await new Promise(resolve=>setImmediate(resolve));
    const old=pages.find(page=>page.slot===a.slot&&page.reusable);
@@ -601,6 +601,148 @@ test('uncertain automatic close is not replayed and does not block another root 
  bridge.request=async(method,args)=>{if(method==='close'&&args.threadId==='a'){closes++;throw new Error('PAGE_CLOSE_PENDING');}return original(method,args);};
  await assert.rejects(ws.collect(clock.now()),/PAGE_CLOSE_PENDING/);assert.equal(bridge.rows.get('b').length,0);assert.equal(bridge.rows.get('a').length,1);
  await ws.collect(clock.now()+LEASE_MS);assert.equal(closes,1);
+});
+
+// Only the extension can attest the binding. Model its list response without
+// exposing a title marker or carrying managed slots into the next generation.
+function restoreGroup(bridge,root){
+ const pages=[...bridge.rows.get(root)];
+ bridge.groups.delete(root);
+ for(const page of pages)bridge.join(root,page);
+ const group=bridge.groups.get(root);
+ group.restored=true;
+ return group;
+}
+
+test('confirmed restoration advances only the resumed root and rejects old handles after broker reload',async t=>{
+ const {ws,bridge,stateFile,make,upstream}=await setup(t,{families:{child:'root'}});
+ const old=unwrap(await ws.call('a','root','open_page',{url:'about:blank'}));
+ await ws.call('b','other','open_page',{url:'about:blank'});
+ bridge.generation='g2';
+ const group=restoreGroup(bridge,'root');
+ const result=unwrap(await ws.call('c','child','list_pages',{}));
+ assert.deepEqual(result.workspace,{status:'READY',groupId:group.id,restored:true});
+ const [page]=result.pages;
+ assert.match(page.pageId,/^p:g2:t1:/);
+ assert.deepEqual([page.source,page.canClose,page.reusable,page.slot,page.lease.status],['external',false,false,null,'AVAILABLE']);
+ assert.equal(bridge.opens,2);
+ assert.deepEqual(JSON.parse(await readFile(stateFile,'utf8')).workspaces,{root:{generation:'g2'},other:{generation:'g1'}});
+ await assert.rejects(ws.call('b','other','list_pages',{}),/WORKSPACE_RESTORE_REQUIRED/);
+ await assert.rejects(ws.call('a','root','take_snapshot',{pageId:old.pageId}),/PAGE_REFERENCE_EXPIRED/);
+ const resumed=make();await resumed.load();
+ assert.equal(unwrap(await resumed.call('a','root','list_pages',{})).pages[0].pageId,page.pageId);
+ await assert.rejects(resumed.call('a','root','take_snapshot',{pageId:old.pageId}),/PAGE_REFERENCE_EXPIRED/);
+ assert.equal(upstream.calls.length,0);
+ await assert.rejects(resumed.call('a','root','close_page',{pageId:page.pageId}),/PAGE_CLOSE_PROTECTED/);
+ assert.match((await resumed.call('a','root','take_snapshot',{pageId:page.pageId})).content[0].text,/uid=/);
+});
+
+test('open rechecks late restoration and adds a managed tab to the confirmed group',async t=>{
+ const {ws,bridge}=await setup(t);
+ await ws.call('c','a','open_page',{url:'about:blank'});
+ bridge.generation='g2';
+ await assert.rejects(ws.call('c','a','list_pages',{}),/WORKSPACE_RESTORE_REQUIRED/);
+ const group=restoreGroup(bridge,'a');
+ const opened=unwrap(await ws.call('c','a','open_page',{url:'about:blank'}));
+ assert.equal(opened.reused,false);
+ assert.match(opened.pageId,/^p:g2:t2:/);
+ assert.deepEqual(bridge.rows.get('a').map(p=>[p.groupId,p.canClose]),[[group.id,false],[group.id,true]]);
+ await assert.rejects(ws.call('c','a','reset_workspace',{acknowledgeLostPages:true}),/WORKSPACE_RESTORE_NOT_REQUIRED/);
+});
+
+test('only an explicit restoration with a valid group and protected members can cross generations',async t=>{
+ const {ws,bridge,stateFile}=await setup(t);
+ await ws.call('c','a','open_page',{url:'about:blank'});
+ bridge.generation='g2';
+ const group=bridge.groups.get('a'),id=group.id;
+ for(const [restored,groupId] of [[undefined,id],['true',id],[true,null],[true,-1],[true,'101'],[true,id]]){
+  Object.assign(group,{restored,id:groupId});
+  await assert.rejects(ws.call('c','a','open_page',{url:'about:blank'}),/WORKSPACE_RESTORE_REQUIRED|WORKSPACE_RESTORE_CONFLICT/);
+ }
+ assert.equal(bridge.opens,1);
+ assert.equal(JSON.parse(await readFile(stateFile,'utf8')).workspaces.a.generation,'g1');
+});
+
+test('reset rechecks late evidence and does not overwrite a conflict or a confirmed group',async t=>{
+ const {ws,bridge,stateFile}=await setup(t);
+ await ws.call('c','a','open_page',{url:'about:blank'});
+ bridge.generation='g2';
+ await assert.rejects(ws.call('c','a','list_pages',{}),/WORKSPACE_RESTORE_REQUIRED/);
+ const request=bridge.request.bind(bridge);
+ bridge.request=async(method,args)=>{if(method==='list')throw new Error('WORKSPACE_RESTORE_CONFLICT');return request(method,args);};
+ const reset=()=>ws.call('c','a','reset_workspace',{acknowledgeLostPages:true});
+ await assert.rejects(reset(),/WORKSPACE_RESTORE_CONFLICT/);
+ assert.equal(JSON.parse(await readFile(stateFile,'utf8')).workspaces.a.generation,'g1');
+ bridge.request=request;restoreGroup(bridge,'a');
+ await assert.rejects(reset(),/WORKSPACE_RESTORE_NOT_REQUIRED/);
+ assert.equal(unwrap(await ws.call('c','a','list_pages',{})).workspace.restored,true);
+});
+
+test('an old UNKNOWN stays on the original receipt across restoration, restart and active-tab import',async t=>{
+ const {ws,bridge,clock,make,journal}=await timedOutPage(t);
+ const before=structuredClone(ws.leases.snapshot()['g1/t1'].unknownCheck);
+ bridge.generation='g2';restoreGroup(bridge,'root');bridge.activeTabId=1;
+ const restored=make();await restored.load();
+ const list=async caller=>unwrap(await restored.call(caller,caller,'list_pages',{})).pages;
+ assert.deepEqual(await list('b'),[]);
+ const [own]=await list('a');
+ assert.equal(own.lease.status,'UNKNOWN');
+ for(const name of ['take_snapshot','release_page'])await assert.rejects(restored.call('a','a',name,{pageId:own.pageId}),/PAGE_EXECUTION_UNKNOWN/);
+ const candidate=unwrap(await restored.call('other','other','get_active_tab',{})).page;
+ await assert.rejects(restored.call('other','other','move_tab_to_workspace',{pageId:candidate.pageId}),/PAGE_EXECUTION_UNKNOWN/);
+ assert.equal(bridge.requests.some(r=>r.method==='move_tab_to_workspace'),false);
+ assert.deepEqual(restored.leases.snapshot()['g1/t1'].unknownCheck,before);
+ assert.equal(restored.leases.snapshot()['g2/t1'],undefined);
+ for(let i=0;i<3;i++){clock.advance(UNKNOWN_LEASE_MS);await restored.checkUnknownExecutions(journal,clock.now());}
+ assert.equal((await list('b'))[0].lease.status,'AVAILABLE');
+ await journal.flush();
+});
+
+test('an executing target cannot be claimed through a new generation, even after idle expiry',async t=>{
+ const {ws,bridge,clock,upstream}=await setup(t,{families:{a:'root',b:'root'}});
+ const {pageId}=unwrap(await ws.call('a','a','open_page',{url:'about:blank'}));
+ const gate=deferred(),started=deferred();
+ upstream.call=async()=>{started.resolve();await gate.promise;throw new OperationError('UPSTREAM_TIMEOUT_OUTCOME_UNKNOWN',{outcome:'UNKNOWN'});};
+ const pending=assert.rejects(ws.call('a','a','evaluate_script',{pageId,function:'()=>true'}),/OUTCOME_UNKNOWN/);
+ await started.promise;
+ bridge.generation='g2';restoreGroup(bridge,'root');clock.advance(LEASE_MS*2);
+ const list=async()=>unwrap(await ws.call('b','b','list_pages',{})).pages;
+ try{assert.deepEqual(await list(),[]);}finally{gate.resolve();await pending;}
+ assert.deepEqual(await list(),[]);
+ assert.equal(ws.leases.snapshot()['g1/t1'].unknown,true);
+});
+
+test('a late list from a replaced extension cannot roll back a newer binding',async t=>{
+ const {ws,bridge,stateFile}=await setup(t,{families:{child:'root'}});
+ await ws.call('r','root','open_page',{url:'about:blank'});
+ const request=bridge.request.bind(bridge),started=deferred(),gate=deferred();
+ bridge.request=async(method,args)=>{
+  const result=await request(method,args);
+  if(method==='title'&&bridge.generation==='g1'){started.resolve();await gate.promise;}
+  return result;
+ };
+ const stale=assert.rejects(ws.call('r','root','list_pages',{}),/WORKSPACE_RESTORE_REQUIRED/);
+ await started.promise;
+ bridge.generation='g2';restoreGroup(bridge,'root');
+ try{
+  const [page]=unwrap(await ws.call('c','child','list_pages',{})).pages;
+  assert.match(page.pageId,/^p:g2:/);
+ }finally{gate.resolve();await stale;}
+ assert.equal(JSON.parse(await readFile(stateFile,'utf8')).workspaces.root.generation,'g2');
+});
+
+test('exit cleanup leaves an UNKNOWN recovered target grouped while releasing an idle peer',async t=>{
+ const {ws,bridge,clock}=await setup(t,{ttl:1000});
+ const first=unwrap(await ws.call('c','root','open_page',{url:'about:blank'}));
+ await ws.call('c','root','open_page',{url:'about:blank',slot:'second'});
+ const token=ws.leases.begin('g1/t1','root',1);ws.leases.finish(token,true);
+ bridge.generation='g2';restoreGroup(bridge,'root');
+ const pages=unwrap(await ws.call('c','root','list_pages',{})).pages;
+ assert.notEqual(pages[0].pageId,first.pageId);
+ assert.deepEqual(pages.map(p=>p.lease.status),['UNKNOWN','AVAILABLE']);
+ await ws.detach('c');clock.advance(LEASE_MS*2);await ws.collect(clock.now());
+ assert.deepEqual(bridge.rows.get('root').map(p=>p.targetId),['t1']);
+ assert.equal(bridge.tabs.size,2);
 });
 
 test('live disconnected and switched-away controllers survive reload; a changed generation requires reset',async t=>{

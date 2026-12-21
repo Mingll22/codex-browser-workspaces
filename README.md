@@ -22,7 +22,7 @@ Page routing identifies a target; it does not establish which conversation owns 
 - Real Chrome group membership is authoritative. Manual moves and closes are accepted; missing pages are never revived. Popups use their actual CDP opener.
 - Screenshots restore the previous active tab and do not bring Chrome to the foreground. Minimized-window capture is supported in the validated Windows environment.
 - Cancellation, deadlines and disconnects return explicit errors; browser mutations are not automatically replayed.
-- Browser/extension session changes require explicit workspace reset rather than guessing old ownership.
+- After session loss, a uniquely marked group with a matching local binding resumes automatically. Its current tabs are protected external pages. Use `list_pages` for fresh handles. Unconfirmed workspaces still require explicit reset.
 
 This is **tool-level page ownership**, not account isolation or an OS security sandbox. Cookies, storage and website accounts remain shared. Programs with independent shell/CDP access are outside this boundary.
 
