@@ -6,14 +6,14 @@ import {randomUUID} from 'node:crypto';
 import {badgeForStatus,StatusError} from '../packages/extension/status.js';
 import {PageSource,WorkspaceStatus} from '../dist/protocol/src/contracts.js';
 
-async function fixture({toolbar=false}={}){
+async function fixture({toolbar=false,local={}}={}){
  const tabs=new Map(),groups=new Map(),windows=new Map([[1,{id:1,type:'normal',incognito:false,focused:false,state:'minimized'}],[2,{id:2,type:'normal',incognito:false,focused:false}]]);
  const calls=[],listeners={};let nextTab=10,nextGroup=20;
  const listener=name=>({addListener(fn){listeners[name]=fn;}});
  const copy=value=>structuredClone(value);
  const getTab=id=>{if(!tabs.has(id))throw new Error(`No tab with id: ${id}`);return copy(tabs.get(id));};
  const chrome={
-  storage:{session:{get:async()=>({}),set:async()=>{}},local:{get:async()=>({}),remove:async()=>{}}},
+  storage:{session:{get:async()=>({}),set:async()=>{}},local:{set:async delta=>Object.assign(local,copy(delta)),get:async key=>({[key]:copy(local[key])}),remove:async key=>{delete local[key]}}},
   runtime:{id:'test-extension',getManifest:()=>({version:'0.4.0'}),onMessage:listener('runtimeMessage'),onConnect:listener('runtimeConnect'),sendMessage:async()=>{}},
   debugger:{getTargets:async()=>[...tabs.values()].map(tab=>({id:tab.targetId,tabId:tab.id,type:'page'}))},
   alarms:{create(){},onAlarm:listener('alarm')},
@@ -27,12 +27,12 @@ async function fixture({toolbar=false}={}){
    move:async(id,options)=>{calls.push(['move',id,copy(options)]);Object.assign(tabs.get(id),options,{groupId:-1});return getTab(id);},
    remove:async id=>{calls.push(['remove',id]);tabs.delete(id);},
   },
-  tabGroups:{get:async id=>{if(!groups.has(id))throw new Error(`No group with id: ${id}`);return copy(groups.get(id));},update:async(id,change)=>{calls.push(['groupUpdate',id,copy(change)]);Object.assign(groups.get(id),change);return copy(groups.get(id));}},
+  tabGroups:{query:async()=>copy([...groups.values()]),get:async id=>{if(!groups.has(id))throw new Error(`No group with id: ${id}`);return copy(groups.get(id));},update:async(id,change)=>{calls.push(['groupUpdate',id,copy(change)]);Object.assign(groups.get(id),change);return copy(groups.get(id));}},
   windows:{get:async id=>copy(windows.get(id)),getLastFocused:async()=>copy(windows.get(1)),getAll:async()=>[...windows.values()].map(copy),create:async()=>{throw new Error('unexpected new window');}}
  };
  function add(options={}){const id=nextTab++;const tab={id,windowId:1,groupId:-1,index:id,title:`Tab ${id}`,url:`https://site.test/${id}`,active:false,targetId:`target-${id}`,...options};tabs.set(id,tab);return copy(tab);}
  const badges=[];if(toolbar)chrome.action={setBadgeText:async value=>badges.push(value),setBadgeBackgroundColor:async()=>{},setTitle:async()=>{}};
- const context=vm.createContext({badgeForStatus,StatusError,PageSource,WorkspaceStatus,chrome,crypto:{randomUUID},console:{error(){}},setTimeout,clearTimeout,WebSocket:class {static OPEN=1;readyState=0;constructor(){}},config:{url:'ws://test',token:'test'}});
+ const context=vm.createContext({badgeForStatus,StatusError,PageSource,WorkspaceStatus,chrome,btoa,crypto:{randomUUID,getRandomValues:bytes=>globalThis.crypto.getRandomValues(bytes)},console:{error(){}},setTimeout,clearTimeout,WebSocket:class {static OPEN=1;readyState=0;constructor(){}},config:{url:'ws://test',token:'test'}});
  vm.runInContext(readFileSync('packages/extension/worker.js','utf8').replace(/^import .*;$/gm,'')+'\nglobalThis.testAPI={ready,status:uiStatus,receiveStatus,setSocketOpen:()=>{socket.readyState=1;},handle:(m,a)=>enqueue(()=>handle(m,a)),drain:()=>queue,state:()=>state};',context);
  await context.testAPI.ready;
  return {chrome,tabs,groups,windows,calls,badges,add,listeners,api:context.testAPI,call:async(method,args={})=>copy(await context.testAPI.handle(method,args)),open:async(threadId='root',slot='main')=>copy(await context.testAPI.handle('open',{threadId,slot,maxTabs:8,title:threadId,allowedTargetIds:[...tabs.values()].map(t=>t.targetId)}))};
@@ -237,4 +237,56 @@ test('idle close rechecks the selected tab, URL, membership and retention inside
  assert.equal(f.tabs.size,1);
  assert.equal((await f.call('close_idle',{...args,url:tab.url})).closed,true);
  assert.equal(f.tabs.size,0);
+});
+
+test('cold session recovers only the paired group with fresh, protected members',async()=>{
+ const local={},first=await fixture({local}),old=await first.open();
+ const id=old.page.groupId,group=first.groups.get(id),marker=local.groupReceipts.root;
+ assert.ok(marker&&group.title.endsWith(marker));
+ await first.call('title',{threadId:'root',title:'New name'});
+ assert.equal(group.title,'New name · cbw-'+marker);
+ const cold=await fixture({local});
+ cold.groups.set(id,{...group,title:'New name'});
+ cold.add({groupId:id});
+ assert.equal((await cold.call('list',{threadId:'root'})).workspace.groupId,null);
+ cold.groups.set(71,{...group,id:71});
+ const manual=cold.add({groupId:71});
+ await assert.rejects(cold.call('move_tab_to_workspace',{threadId:'foreign',tabId:manual.id,targetId:manual.targetId}),/PAGE_IN_ANOTHER_WORKSPACE/);
+ const listing=await cold.call('list',{threadId:'root'});
+ assert.equal(listing.workspace.restored,true);
+ assert.equal(listing.workspace.groupId,71);
+ assert.notEqual(listing.generation,old.generation);
+ assert.equal(listing.pages.length,1);
+ const [page]=listing.pages;
+ assert.notEqual(page.membershipId,old.page.membershipId);
+ assert.equal(page.tabId,manual.id);assert.equal(page.canClose,false);
+ assert.equal(page.slot,null);assert.equal(page.reusable,false);
+ await assert.rejects(cold.call('close',{threadId:'root',...page}),/PAGE_CLOSE_PROTECTED/);
+ assert.equal((await cold.open()).page.groupId,71);
+ assert.equal(cold.groups.size,2);
+});
+
+test('ambiguous or shared receipts fail closed without changing tabs or creating groups',async()=>{
+ const local={},first=await fixture({local}),opened=await first.open();
+ const group=first.groups.get(opened.page.groupId),cold=await fixture({local});
+ for(const id of [44,45])cold.groups.set(id,{...group,id});
+ await assert.rejects(cold.open(),/WORKSPACE_RESTORE_CONFLICT/);
+ cold.groups.delete(45);cold.groups.get(44).shared=true;
+ await assert.rejects(cold.open(),/WORKSPACE_RESTORE_CONFLICT/);
+ assert.equal(cold.tabs.size,0);assert.equal(cold.groups.size,1);
+});
+
+test('a replacement group gets a new receipt and a previous copy cannot claim its root',async()=>{
+ const local={},first=await fixture({local}),original=await first.open();
+ const prior=first.groups.get(original.page.groupId);
+ first.groups.delete(prior.id);first.tabs.delete(original.page.tabId);
+ const next=await first.open();
+ const replacement=first.groups.get(next.page.groupId);
+ assert.notEqual(prior.title,replacement.title);
+ const cold=await fixture({local});
+ cold.groups.set(prior.id,prior);cold.add({groupId:prior.id});
+ assert.equal((await cold.call('list',{threadId:'root'})).workspace.groupId,null);
+ cold.groups.set(replacement.id,replacement);cold.add({groupId:replacement.id});
+ assert.equal((await cold.call('list',{threadId:'root'})).workspace.groupId,replacement.id);
+ assert.equal((await cold.call('list',{threadId:'other'})).workspace.groupId,null);
 });

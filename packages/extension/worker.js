@@ -44,8 +44,44 @@ async function removeOwnedTab(tabId){
   }finally{clearTimeout(timer);}
 }
 
+// The display label and numeric Chrome IDs are never identity. Only a unique,
+// per-group random receipt paired with this installation can bridge sessions.
+const markerPattern=/ · cbw-([A-Za-z0-9_-]{16})$/;
+let receipts={};
+function displayName(title=''){return title.replace(markerPattern,'');}
+async function markGroup(root,ws,group,title,color){
+  if(group.shared)return;
+  let token=ws.receipt;
+  if(!token||receipts[root]!==token){
+    token=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(12)))).replaceAll('+','-').replaceAll('/','_');
+    const next={...receipts,[root]:token};
+    await chrome.storage.local.set({groupReceipts:next});
+    receipts=next;ws.receipt=token;
+  }
+  const marked=displayName(title)+' · cbw-'+token;
+  if(group.title!==marked||color)await mutate(()=>chrome.tabGroups.update(group.id,{title:marked,...(color?{color}:{})}));
+}
+async function recoverGroup(root){
+  const token=receipts[root];
+  if(!token||state.workspaces[root])return;
+  if(!/^[A-Za-z0-9_-]{16}$/.test(token)||Object.values(receipts).filter(t=>t===token).length!==1)fail('WORKSPACE_RESTORE_CONFLICT');
+  const matches=(await chrome.tabGroups.query({})).filter(g=>markerPattern.exec(g.title)?.[1]===token);
+  if(!matches.length)return;
+  const [group]=matches;
+  if(matches.length!==1||group.shared||Object.values(state.workspaces).some(w=>w.groupId===group.id))fail('WORKSPACE_RESTORE_CONFLICT');
+  const win=await chrome.windows.get(group.windowId);
+  if(win.incognito||win.type!=='normal')fail('WORKSPACE_WINDOW_UNAVAILABLE');
+  const current=await chrome.tabGroups.get(group.id);
+  if(current.shared||current.windowId!==group.windowId||current.title!==group.title)fail('WORKSPACE_RESTORE_CONFLICT');
+  // Never resurrect slots, historical targets, close authority or page handles.
+  state.workspaces[root]={groupId:group.id,windowId:group.windowId,tabs:{},receipt:token,restored:true,color:group.color};
+  event('group_restored',root,{groupId:group.id});
+  await save();
+}
+
 const ready=chrome.storage.session.get('state').then(async initial=>{
   const {workspaceUpgrade}=await chrome.storage.local.get('workspaceUpgrade');
+  receipts=(await chrome.storage.local.get('groupReceipts')).groupReceipts??{};
   if(workspaceUpgrade){
     // Explicit admin upgrade only: never restore ownership across a browser
     // session or infer it from a title, URL, or recycled numeric tab ID.
@@ -61,6 +97,11 @@ const ready=chrome.storage.session.get('state').then(async initial=>{
   state.protectedTargets??={};
   const windows=new Set(Object.values(state.workspaces).filter(ws=>Object.keys(ws.tabs).length).map(ws=>ws.windowId));
   if(state.windowId===undefined&&windows.size===1)state.windowId=[...windows][0];
+  // Seed existing exact bindings when upgrading the installed extension.
+  if(workspaceUpgrade)for(const [root,ws] of Object.entries(state.workspaces)){
+    const group=await workspaceGroup(ws);
+    if(group)await markGroup(root,ws,group,group.title);
+  }
   await save();
   if(workspaceUpgrade)await chrome.storage.local.remove('workspaceUpgrade');
 });
@@ -162,6 +203,7 @@ async function handle(method,args,request){
 
 async function handleCore(method,args) {
   if(method!=='ping'&&state.modelVersion!==2)fail('WORKSPACE_FAMILY_MIGRATION_REQUIRED');
+  if(['list','open','move_tab_to_workspace'].includes(method))await recoverGroup(args.threadId);
   if(method==='finalize_open'){
     await checkedPage(args);
     return {generation:state.generation,closedBlankTabs:0};
@@ -176,14 +218,20 @@ async function handleCore(method,args) {
   }
   if(method==='move_tab_to_workspace'){
     let ws=state.workspaces[args.threadId];
-    if(!ws)ws=state.workspaces[args.threadId]={tabs:{},groupId:null};
     let tab=await chrome.tabs.get(args.tabId);
     if(await pageTarget(tab.id)!==args.targetId)fail('PAGE_TARGET_CHANGED');
     const window=await chrome.windows.get(tab.windowId);
     if(window.incognito||window.type!=='normal')fail('WORKSPACE_WINDOW_UNAVAILABLE');
+    // A dormant family may not have listed its restored group yet.
+    if(tab.groupId>=0&&Object.keys(receipts).length){
+      const from=await chrome.tabGroups.get(tab.groupId);
+      const marker=markerPattern.exec(from.title)?.[1];
+      if(marker&&Object.entries(receipts).some(([id,key])=>key===marker&&id!==args.threadId))fail('PAGE_IN_ANOTHER_WORKSPACE');
+    }
     for(const [threadId,other] of Object.entries(state.workspaces)){
       if(threadId!==args.threadId&&other.groupId!==null&&tab.groupId===other.groupId)fail('PAGE_IN_ANOTHER_WORKSPACE');
     }
+    if(!ws)ws=state.workspaces[args.threadId]={tabs:{},groupId:null};
     const group=await workspaceGroup(ws);
     const already=Boolean(group&&tab.groupId===group.id);
     // External protection is attached to stable target identity, before moving.
@@ -193,7 +241,10 @@ async function handleCore(method,args) {
       ws.groupId=await mutate(()=>chrome.tabs.group(group?{tabIds:tab.id,groupId:group.id}:{tabIds:tab.id,createProperties:{windowId:tab.windowId}}));
       ws.windowId=group?.windowId??tab.windowId;
       await save();
-      if(!group)await mutate(()=>chrome.tabGroups.update(ws.groupId,{title:args.title,color:colorFor(ws)}));
+      if(!group){
+        delete ws.receipt;delete ws.restored;
+        await markGroup(args.threadId,ws,{id:ws.groupId},args.title,colorFor(ws));await save();
+      }
     }
     return {generation:state.generation,page:await checkedPage(args),reused:already,createdGroup:!group};
   }
@@ -227,7 +278,7 @@ async function handleCore(method,args) {
   if(method==='list'){
     const own=await pages(args.threadId),ws=state.workspaces[args.threadId];
     const group=await workspaceGroup(ws);
-    return {generation:state.generation,pages:own,workspace:{status:own.length?WorkspaceStatus.READY:group?WorkspaceStatus.GROUP_PRESENT:WorkspaceStatus.EMPTY,groupId:group?.id??null,nextAction:own.length?'use_owned_page':'open_page',revoked:ws?.revoked??[],events:(state.events??[]).filter(e=>e.threadId===args.threadId).slice(-12)},runtime:{extension:chrome.runtime.getManifest().version}};
+    return {generation:state.generation,pages:own,workspace:{status:own.length?WorkspaceStatus.READY:group?WorkspaceStatus.GROUP_PRESENT:WorkspaceStatus.EMPTY,groupId:group?.id??null,restored:Boolean(group&&ws.restored),nextAction:own.length?'use_owned_page':'open_page',revoked:ws?.revoked??[],events:(state.events??[]).filter(e=>e.threadId===args.threadId).slice(-12)},runtime:{extension:chrome.runtime.getManifest().version}};
   }
   if(method==='open') {
     let ws=state.workspaces[args.threadId];
@@ -267,7 +318,8 @@ async function handleCore(method,args) {
       assignedGroupId=groupId;ws.groupId=groupId;event(group?'group_reused':'group_created',args.threadId,{groupId,tabId:tab.id});
       ws.tabs[tab.id]={slot:args.slot,retained:false,source:PageSource.MANAGED,protected:false};
       await save();
-      await mutate(()=>chrome.tabGroups.update(groupId,group?{title:args.title}:{title:args.title,color:colorFor(ws)}));
+      if(!group){delete ws.receipt;delete ws.restored;}
+      await markGroup(args.threadId,ws,group??{id:groupId},args.title,group?undefined:colorFor(ws));
       await save();
       const page=(await pages(args.threadId)).find(p=>p.tabId===tab.id);
       if(!page)missingPage(args.threadId,ws.tabs[tab.id]?.targetId);
@@ -288,7 +340,7 @@ async function handleCore(method,args) {
   }
   if(method==='title') {
     const group=await workspaceGroup(state.workspaces[args.threadId]);
-    if(group&&group.title!==args.title)await mutate(()=>chrome.tabGroups.update(group.id,{title:args.title}));
+    if(group){await markGroup(args.threadId,state.workspaces[args.threadId],group,args.title);await save();}
     return {};
   }
   if(method==='prepare_capture') {
@@ -475,7 +527,7 @@ async function uiStatus(refresh=false){
       const leasedPages=targetIds.filter(targetId=>snapshot?.leasedTargets.some(lease=>lease.targetId===targetId&&(lease.unknown||lease.executing||lease.expiresAt>Date.now()))).length;
       const protectedPages=tabs.filter((tab,index)=>!ws.tabs[tab.id]||ws.tabs[tab.id].protected||state.protectedTargets[targetIds[index]]).length;
       const mcpConnections=workspaceConnections?(workspaceConnections[root]??0):null;
-      result.workspaces.push({groupId:group.id,title:group.title,color:group.color,pageCount:tabs.length,leasedPages:fresh?leasedPages:null,protectedPages,mcpConnections});
+      result.workspaces.push({groupId:group.id,title:displayName(group.title),color:group.color,pageCount:tabs.length,leasedPages:fresh?leasedPages:null,protectedPages,mcpConnections});
     }
     return result;
   });

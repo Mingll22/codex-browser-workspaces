@@ -11,7 +11,7 @@ async function setup({saved,upgrade,initialTabs=[],emitGroupEvents=false}={}){
  const listeners={};
  const event={addListener(){}};
  const chrome={
-  storage:{session:{async get(){return {state:stored};},async set({state}){stored=structuredClone(state);}},local:{async get(){return {workspaceUpgrade:archive};},async remove(){archive=undefined;}}},
+  storage:{session:{async get(){return {state:stored};},async set({state}){stored=structuredClone(state);}},local:{async set(){},async get(){return {workspaceUpgrade:archive};},async remove(){archive=undefined;}}},
   debugger:{async getTargets(){return [...tabs.values()].map(t=>({id:'target-'+t.id,tabId:t.id,type:'page'}));}},
   runtime:{getManifest:()=>({version:'test'})},alarms:{onAlarm:event,create(){}},
   tabs:{
@@ -32,7 +32,7 @@ async function setup({saved,upgrade,initialTabs=[],emitGroupEvents=false}={}){
    async update(id,args){assert.equal(args.focused,false);Object.assign(windows.get(id),args);return {...windows.get(id)};},
   },
  };
- const context=vm.createContext({PageSource,WorkspaceStatus,chrome,crypto:{randomUUID},console,Date:{now:()=>now},config:{url:'ws://127.0.0.1:1',token:'test'},WebSocket:class {readyState=0;constructor(){peer=this;}send(payload){wire.push(JSON.parse(payload));}},setTimeout,clearTimeout});
+ const context=vm.createContext({PageSource,WorkspaceStatus,chrome,btoa,crypto:{randomUUID,getRandomValues:bytes=>globalThis.crypto.getRandomValues(bytes)},console,Date:{now:()=>now},config:{url:'ws://127.0.0.1:1',token:'test'},WebSocket:class {readyState=0;constructor(){peer=this;}send(payload){wire.push(JSON.parse(payload));}},setTimeout,clearTimeout});
  const source=readFileSync('packages/extension/worker.js','utf8').replace(/^import .*;$/gm,'').replace("import {PageSource,WorkspaceStatus} from './contracts.js';",'');
  vm.runInContext(source+'\nglobalThis.testReady=ready;globalThis.testHandle=handle;',context);await context.testReady;
  return {chrome,tabs,windows,groups,updates,hello:()=>{peer.onopen();return wire.find(message=>message.type==='hello');},emitUpdated:(id,groupId)=>listeners.updated(id,{groupId}),emitRemoved:id=>listeners.removed(id),enqueue:fn=>vm.runInContext("enqueue",context)(fn),drain:()=>vm.runInContext('queue',context),advance:ms=>now+=ms,call:(method,args)=>context.testHandle(method,args),callWithRequest:(method,args,request)=>context.testHandle(method,args,request),stored:()=>stored,archive:()=>archive};
@@ -238,6 +238,7 @@ test('cross-window move keeps its newly established membership after delayed Chr
  const f=await setup({emitGroupEvents:true});
  const owned=await f.enqueue(()=>open(f.call,'A'));await f.drain();
  f.windows.set(999,{id:999,type:'normal',state:'normal'});
+ f.groups.set(77,{id:77,windowId:999,title:'User group'});
  f.tabs.set(1000,{id:1000,windowId:999,groupId:77,active:true,url:'https://example.org/user'});
  const moved=await f.enqueue(()=>f.call('move_tab_to_workspace',{threadId:'A',tabId:1000,targetId:'target-1000',title:'A'}));
  await f.drain();
